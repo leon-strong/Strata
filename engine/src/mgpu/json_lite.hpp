@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cctype>
+#include <cstdint>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -39,23 +40,35 @@ inline std::string num(double v) {
 }
 inline std::string u64(uint64_t v) { return std::to_string((unsigned long long) v); }
 
+struct Member;
+
 struct Value {
     enum Type { Null, Bool, Number, String, Array, Object } type = Null;
     bool b = false;
     double n = 0.0;
     std::string s;
     std::vector<Value> a;
-    std::vector<std::pair<std::string, Value>> o;
+    // object members: a named struct rather than std::pair<string, Value> - instantiating pair with the
+    // still-incomplete Value is rejected by libstdc++ 13 (a vector of a forward-declared struct is not)
+    std::vector<Member> o;
 
-    const Value* get(const std::string& key) const {
-        if (type != Object) return nullptr;
-        for (const auto& kv : o) if (kv.first == key) return &kv.second;
-        return nullptr;
-    }
+    // defined below: Member and Value are incomplete until this class's closing brace
+    const Value* get(const std::string& key) const;
     double num_or(const std::string& key, double d) const { const Value* v = get(key); return v && v->type == Number ? v->n : d; }
     bool bool_or(const std::string& key, bool d) const { const Value* v = get(key); return v && v->type == Bool ? v->b : d; }
     std::string str_or(const std::string& key, const std::string& d) const { const Value* v = get(key); return v && v->type == String ? v->s : d; }
 };
+
+struct Member {
+    std::string key;
+    Value value;
+};
+
+inline const Value* Value::get(const std::string& key) const {
+    if (type != Object) return nullptr;
+    for (const auto& kv : o) if (kv.key == key) return &kv.value;
+    return nullptr;
+}
 
 class Parser {
 public:
@@ -132,7 +145,7 @@ private:
                 ++p_;
                 Value child;
                 if (!value(child, depth + 1)) return false;
-                v.o.emplace_back(std::move(k), std::move(child));
+                v.o.push_back(Member{std::move(k), std::move(child)});
                 ws();
                 if (p_ < t_.size() && t_[p_] == ',') { ++p_; continue; }
                 if (p_ < t_.size() && t_[p_] == '}') { ++p_; return true; }

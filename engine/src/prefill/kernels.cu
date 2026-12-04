@@ -271,6 +271,59 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
         if (xn16_lo) xn16_lo[xo + d] = bf_lo(x, h);
     }
 }
+// gr_write_norm_rs_kernel with 16-byte accesses (from nicjunjie/Strata-rdna3 3dbb40516): R and bo move as float4,
+// the BF16 image as 8 bytes a store.  The written values are the scalar kernel's expressions, and the row's sum of
+// squares is rebuilt from an LDS copy of the row in the reference's per-thread order (d = tid + 256 k, k ascending,
+// `ss += x * x` as written there) with the same block_sum, so R, rs and xn16 must be the same bits
+// (tests/hip/prefill_gr_write_bench.cpp prints the three checksums).  Plain BF16 images only (no xn16_lo, no FP16
+// image); STRATA_HC_WN4=0 restores the scalar kernel.  Their bench: write+norm -5 %, 3.36 -> 3.02 ms at 16K.
+__global__ void __launch_bounds__(256) gr_write_norm_rs4_kernel(float* __restrict__ R, const float* __restrict__ bo,
+                                                               const float* __restrict__ inj, int64_t inj_ld,
+                                                               const float* __restrict__ w, float eps,
+                                                               float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
+                                                               int64_t ldx) {
+    __shared__ float sh[32];
+    __shared__ __align__(16) float xs[N];
+    constexpr int F = N / 4;                        // 640 float4 a row
+    const int64_t row = blockIdx.x;                 // t * 4 + c
+    const int64_t t = row / HC;
+    const int c = (int) (row % HC);
+    float4* r4 = reinterpret_cast<float4*>(R + row * N);
+    const float4* b4 = reinterpret_cast<const float4*>(bo + t * N);
+    const int64_t xo = t * ldx + (int64_t) c * N;
+    const float sc = 2.0f * sigm(inj[t * inj_ld + c] / (float) HC);
+    float4 v[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int f = threadIdx.x + 256 * j;
+        if (f < F) {
+            const float4 a = r4[f], b = b4[f];
+            float4 x;
+            x.x = fmaf(b.x, sc, a.x); x.y = fmaf(b.y, sc, a.y); x.z = fmaf(b.z, sc, a.z); x.w = fmaf(b.w, sc, a.w);
+            r4[f] = x;
+            v[j] = x;
+            *reinterpret_cast<float4*>(&xs[4 * f]) = x;
+        }
+    }
+    __syncthreads();
+    float ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < GRW_PER; ++k) { const float x = xs[threadIdx.x + 256 * k]; ss = fmaf(x, x, ss); }
+    const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
+    if (threadIdx.x == 0) rs_out[row] = rs;
+    const float4* w4 = reinterpret_cast<const float4*>(w + c * N);
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int f = threadIdx.x + 256 * j;
+        if (f < F) {
+            const float4 g = w4[f];
+            const float4 x = v[j];
+            const uint32_t lo = (uint32_t) act16(x.x * rs * g.x) | ((uint32_t) act16(x.y * rs * g.y) << 16);
+            const uint32_t hi = (uint32_t) act16(x.z * rs * g.z) | ((uint32_t) act16(x.w * rs * g.w) << 16);
+            *reinterpret_cast<uint2*>(xn16 + xo + 4 * f) = make_uint2(lo, hi);
+        }
+    }
+}
 // S23 (opt-in STRATA_CVEC_FUSE=1): a steered layer's FFN write, its control vector and the next half's norm in one
 // pass over R (was gr_write + cvec_apply + gr_norm_rs: three).  The write is gr_write_kernel's, the vector
 // cvec_kernel's (the same per-thread dot order over d = tid + 256 k, the same two-level xor reduction), the norm
@@ -3028,9 +3081,17 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
 }
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
-    gr_write_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, inj_ld, w_norm_next, eps,
-                                                                                      rs, xn16, xn16_lo,
-                                                                                      ldx > 0 ? ldx : D, f16img ? 1 : 0);
+    // the float4 kernel only where its image is the plain BF16 one (no second image, no FP16 image): its stores are
+    // 8 bytes of BF16.  STRATA_HC_WN4=0 restores the scalar kernel (both are the same bits; see the kernel's note).
+    static const bool wn4 = [] { const char* e = std::getenv("STRATA_HC_WN4"); return !(e != nullptr && e[0] == '0'); }();
+    const int64_t ld = ldx > 0 ? ldx : D;
+    if (wn4 && xn16_lo == nullptr && !f16img)
+        gr_write_norm_rs4_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(
+            R, bo, inj, inj_ld, w_norm_next, eps, rs, xn16, ld);
+    else
+        gr_write_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, inj_ld, w_norm_next,
+                                                                                      eps, rs, xn16, xn16_lo, ld,
+                                                                                      f16img ? 1 : 0);
     check("gr_write_norm_rs");
 }
 void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* v_l,

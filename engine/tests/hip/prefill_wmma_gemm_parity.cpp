@@ -255,6 +255,223 @@ CaseStatus run_gemm_case(DeviceBuffer& dx, DeviceBuffer& dw, DeviceBuffer& dy,
     return CaseStatus::Passed;
 }
 
+// ============================================================================
+// The grouped entry point: ONE launch over `count` experts with distinct token
+// counts (strata_wmma_grouped_f16).  Both entry points run the same 64x64x16
+// four-wave tile with the same fragment mapping and the same k-loop order, so
+// for the exactly-representable inputs used here the two must agree BIT FOR
+// BIT.  What the case actually tests is that a group member's rows, weight
+// matrix and output rows are the ones the single-expert call would have used,
+// that a thin or empty member corrupts nobody, and that padding columns and
+// the end guard are untouched.
+// ============================================================================
+
+CaseStatus run_grouped_case(int64_t N, int64_t K, int64_t ldy, float beta,
+                            const std::vector<int64_t>& ne_in, uint32_t seed,
+                            double& out_max_abs, MismatchRecord* first_mismatch, size_t& failure_count) {
+    const char* dtype_str = "f16";
+    const int count = (int) ne_in.size();
+    if (count < 2 || count > STRATA_WMMA_GROUP_MAX) return CaseStatus::Skipped;
+
+    std::vector<int32_t> off((size_t) count), ne((size_t) count);
+    int64_t rows = 0;
+    for (int i = 0; i < count; ++i) {
+        ne[(size_t) i] = (int32_t) ne_in[(size_t) i];
+        off[(size_t) i] = (int32_t) rows;
+        rows += ne_in[(size_t) i];
+        if (rows > (int64_t) INT32_MAX) return CaseStatus::Skipped;
+    }
+    if (rows <= 0) return CaseStatus::Skipped;
+
+    const size_t x_count = (size_t) rows * (size_t) K;
+    const size_t w_count = (size_t) count * (size_t) N * (size_t) K;
+    const size_t y_count = (size_t) rows * (size_t) ldy + 16;  // 16 guard floats past the last matrix
+
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> dist(-8, 8);
+    std::vector<uint16_t> x(x_count), w(w_count);
+    for (size_t i = 0; i < x_count; ++i) x[i] = encode(dist(rng) * 0.0625f, false);
+    for (size_t i = 0; i < w_count; ++i) w[i] = encode(dist(rng) * 0.0625f, false);
+    std::vector<float> initial_y(y_count, kSentinel);
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t n = 0; n < N; ++n) {
+            initial_y[(size_t) r * ldy + n] =
+                (beta == 0.0f) ? -888.25f : static_cast<float>((r * 5 + n * 3) % 17 - 8) * 0.0625f;
+        }
+    }
+
+    DeviceBuffer dx(x_count * sizeof(uint16_t));
+    DeviceBuffer dw(w_count * sizeof(uint16_t));
+    DeviceBuffer dgot(y_count * sizeof(float));
+    DeviceBuffer dref(y_count * sizeof(float));
+
+    hipStream_t stream = nullptr;
+    HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+    HIP_CHECK(hipMemcpyAsync(dx.p, x.data(), x_count * sizeof(uint16_t), hipMemcpyHostToDevice, stream));
+    HIP_CHECK(hipMemcpyAsync(dw.p, w.data(), w_count * sizeof(uint16_t), hipMemcpyHostToDevice, stream));
+    HIP_CHECK(hipMemcpyAsync(dgot.p, initial_y.data(), y_count * sizeof(float), hipMemcpyHostToDevice, stream));
+    HIP_CHECK(hipMemcpyAsync(dref.p, initial_y.data(), y_count * sizeof(float), hipMemcpyHostToDevice, stream));
+
+    // reference: the per-expert entry point, one expert at a time, same buffers and same layout
+    for (int i = 0; i < count; ++i) {
+        if (ne[(size_t) i] <= 0) continue;
+        const bool ok = strata_wmma_gemm_f16(static_cast<const uint16_t*>(dx.p) + (size_t) off[(size_t) i] * (size_t) K,
+                                             static_cast<const uint16_t*>(dw.p) + (size_t) i * (size_t) N * (size_t) K,
+                                             static_cast<float*>(dref.p) + (size_t) off[(size_t) i] * (size_t) ldy,
+                                             ne[(size_t) i], N, K, ldy, beta, stream);
+        if (!ok) {
+            HIP_CHECK(hipStreamSynchronize(stream));
+            HIP_CHECK(hipStreamDestroy(stream));
+            return CaseStatus::Skipped;
+        }
+    }
+    const bool launched = strata_wmma_grouped_f16(static_cast<const uint16_t*>(dx.p),
+                                                  static_cast<const uint16_t*>(dw.p),
+                                                  static_cast<float*>(dgot.p), off.data(), ne.data(), count,
+                                                  N, K, ldy, beta, stream);
+    if (!launched) {
+        HIP_CHECK(hipStreamSynchronize(stream));
+        HIP_CHECK(hipStreamDestroy(stream));
+        return CaseStatus::Skipped;
+    }
+
+    std::vector<float> got(y_count), ref(y_count);
+    HIP_CHECK(hipMemcpyAsync(got.data(), dgot.p, y_count * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_CHECK(hipMemcpyAsync(ref.data(), dref.p, y_count * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_CHECK(hipStreamSynchronize(stream));
+    HIP_CHECK(hipStreamDestroy(stream));
+
+    double case_max_abs = 0.0;
+    for (int i = 0; i < count; ++i) {
+        for (int64_t r = off[(size_t) i]; r < off[(size_t) i] + ne[(size_t) i]; ++r) {
+            for (int64_t n = 0; n < N; ++n) {
+                const size_t idx = (size_t) r * (size_t) ldy + (size_t) n;
+                const double delta = std::abs((double) got[idx] - (double) ref[idx]);
+                case_max_abs = std::max(case_max_abs, delta);
+                if (got[idx] != ref[idx]) {
+                    ++failure_count;
+                    if (first_mismatch && first_mismatch->dtype[0] == '\0') {
+                        *first_mismatch = MismatchRecord{dtype_str, rows, N, K, ldy, beta, r, n, got[idx], ref[idx],
+                                                         delta, false};
+                    }
+                    std::fprintf(stderr,
+                                 "FAIL: grouped vs per-expert: expert=%d N=%ld K=%ld ldy=%ld beta=%.1f at (%ld, %ld): "
+                                 "grouped=%.9g per_expert=%.9g delta=%.9g\n",
+                                 i, N, K, ldy, beta, r, n, got[idx], ref[idx], delta);
+                    out_max_abs = std::max(out_max_abs, case_max_abs);
+                    return CaseStatus::Failed;
+                }
+            }
+        }
+        // padding columns and the end guard must be exactly as they were written
+        for (int64_t r = off[(size_t) i]; r < off[(size_t) i] + ne[(size_t) i]; ++r) {
+            for (int64_t col = N; col < ldy; ++col) {
+                const size_t idx = (size_t) r * (size_t) ldy + (size_t) col;
+                if (got[idx] != kSentinel) {
+                    ++failure_count;
+                    std::fprintf(stderr, "FAIL: grouped touched padding column: N=%ld ldy=%ld row=%ld col=%ld got=%.9g\n",
+                                 N, ldy, r, col, got[idx]);
+                    return CaseStatus::Failed;
+                }
+            }
+        }
+    }
+    for (size_t g = (size_t) rows * (size_t) ldy; g < y_count; ++g) {
+        if (got[g] != kSentinel) {
+            ++failure_count;
+            std::fprintf(stderr, "FAIL: grouped touched the end guard: index=%zu got=%.9g\n", g, got[g]);
+            return CaseStatus::Failed;
+        }
+    }
+    out_max_abs = std::max(out_max_abs, case_max_abs);
+    return CaseStatus::Passed;
+}
+
+// ============================================================================
+// Accuracy at the ENGINE'S OWN shapes with RANDOM (not exactly representable)
+// inputs, against a double-precision CPU reference on sampled outputs.
+//
+// SINGLE-expert entry point only.  A grouped call gives member i its OWN weight
+// slab (W_base + i*N*K), so a reference computed from slab 0 is wrong for every
+// member but the first - the group cases above compare bitwise against the
+// per-member single call instead, which is the property that matters.
+//
+// The exact-input cases above prove the tiling; this one proves the *k-loop*:
+// at K=2560 the double-buffered LDS loop runs 160 iterations, and an error
+// there (a dropped tile, a stale buffer) shows up as an O(value) error at every
+// sampled point.  Tolerance: the matrix core rounds toward zero rather than to
+// nearest (see the note above), so a 160-tile accumulation may drift from the
+// round-to-nearest reference; 1e-4 + 1e-3*|ref| is far above that drift and far
+// below any structural error.
+// ============================================================================
+
+CaseStatus run_engine_shape_case(DeviceBuffer& dx, DeviceBuffer& dw, DeviceBuffer& dy, hipStream_t stream,
+                                 int64_t T, int64_t N, int64_t K, int64_t ldy, bool grouped,
+                                 uint32_t seed, double& out_max_abs, MismatchRecord* first_mismatch,
+                                 size_t& failure_count) {
+    const char* dtype_str = grouped ? "f16 grouped engine-shape" : "f16 engine-shape";
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-0.1f, 0.1f);   // the prompt path's activation/weight scale
+    std::vector<uint16_t> x((size_t) T * K), w((size_t) N * K);
+    for (auto& v : x) v = encode(dist(rng), false);
+    for (auto& v : w) v = encode(dist(rng), false);
+    const size_t y_count = (size_t) T * ldy + 16;
+    std::vector<float> initial_y(y_count, kSentinel);
+    for (int64_t t = 0; t < T; ++t)
+        for (int64_t n = 0; n < N; ++n) initial_y[(size_t) t * ldy + n] = 0.0f;
+
+    HIP_CHECK(hipMemcpyAsync(dx.p, x.data(), x.size() * sizeof(uint16_t), hipMemcpyHostToDevice, stream));
+    HIP_CHECK(hipMemcpyAsync(dw.p, w.data(), w.size() * sizeof(uint16_t), hipMemcpyHostToDevice, stream));
+    HIP_CHECK(hipMemcpyAsync(dy.p, initial_y.data(), y_count * sizeof(float), hipMemcpyHostToDevice, stream));
+
+    bool launched = false;
+    if (grouped) {
+        // two experts with different token counts, both ending inside this T
+        const int64_t t0 = std::max<int64_t>(1, T / 3), t1 = std::max<int64_t>(1, T - t0);
+        const int32_t off[2] = {0, (int32_t) t0};
+        const int32_t ne[2] = {(int32_t) t0, (int32_t) t1};
+        launched = strata_wmma_grouped_f16(static_cast<const uint16_t*>(dx.p), static_cast<const uint16_t*>(dw.p),
+                                           static_cast<float*>(dy.p), off, ne, 2, N, K, ldy, 0.0f, stream);
+        if (!launched) { HIP_CHECK(hipStreamSynchronize(stream)); return CaseStatus::Skipped; }
+    } else {
+        launched = strata_wmma_gemm_f16(static_cast<const uint16_t*>(dx.p), static_cast<const uint16_t*>(dw.p),
+                                        static_cast<float*>(dy.p), T, N, K, ldy, 0.0f, stream);
+        if (!launched) { HIP_CHECK(hipStreamSynchronize(stream)); return CaseStatus::Skipped; }
+    }
+
+    std::vector<float> got(y_count);
+    HIP_CHECK(hipMemcpyAsync(got.data(), dy.p, y_count * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_CHECK(hipStreamSynchronize(stream));
+
+    // sampled double-precision reference
+    const int samples = 64;
+    double case_max_abs = 0.0;
+    for (int i = 0; i < samples; ++i) {
+        const int64_t m = (int64_t) ((int64_t) i * 7919 % T);
+        const int64_t n = (int64_t) ((int64_t) i * 104729 % N);
+        double sum = 0.0;
+        for (int64_t k = 0; k < K; ++k)
+            sum += (double) decode(x[(size_t) m * K + k], false) * (double) decode(w[(size_t) n * K + k], false);
+        const float ref = (float) sum;
+        const float v = got[(size_t) m * ldy + n];
+        const double delta = std::abs((double) v - (double) ref);
+        case_max_abs = std::max(case_max_abs, delta);
+        const double tol = 1e-4 + 1e-3 * std::abs((double) ref);
+        if (!std::isfinite(v) || delta > tol) {
+            ++failure_count;
+            if (first_mismatch && first_mismatch->dtype[0] == '\0')
+                *first_mismatch = MismatchRecord{dtype_str, T, N, K, ldy, 0.0f, m, n, v, ref, delta, false};
+            std::fprintf(stderr,
+                         "FAIL: %s T=%ld N=%ld K=%ld ldy=%ld at (%ld, %ld): got=%.9g ref=%.9g delta=%.3e tol=%.3e\n",
+                         dtype_str, T, N, K, ldy, m, n, v, ref, delta, tol);
+            out_max_abs = std::max(out_max_abs, case_max_abs);
+            return CaseStatus::Failed;
+        }
+    }
+    out_max_abs = std::max(out_max_abs, case_max_abs);
+    return CaseStatus::Passed;
+}
+
 struct DeclinedShape {
     int64_t T, N, K, ldy;
     float beta;
@@ -413,6 +630,130 @@ int main() {
                 }
             }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // The grouped entry point (strata_wmma_grouped_f16)
+    // ------------------------------------------------------------------
+    {
+        struct GroupCase {
+            int64_t N, K, ldy;
+            float beta;
+            std::vector<int64_t> ne;
+            const char* note;
+        };
+        const std::vector<GroupCase> kGroupCases = {
+            {16, 16, 16, 0.0f, {1, 1}, "two single-row experts"},
+            {16, 32, 20, 1.0f, {1, 17, 0, 33}, "beta=1, strided, an empty member"},
+            {64, 16, 64, 0.0f, {63, 64, 65, 127}, "tile boundaries either side"},
+            {65, 80, 72, 1.0f, {5, 5, 5, 5, 5, 5, 5, 5}, "eight equal thin members, strided"},
+            {256, 64, 256, 0.0f, {1, 2, 3, 5, 8, 13, 21, 34}, "mixed thin members"},
+            {256, 48, 263, 1.0f, {64, 1, 127, 3, 16, 17, 33, 2}, "mixed, ldy > N, beta=1"},
+            // the engine's two prompt-path shapes, with a trace-like token-count spread
+            {1280, 2560, 1280, 0.0f, {1, 7, 25, 53, 64, 129, 1050, 3}, "engine gate/up n=1280 k=2560"},
+            {2560, 640, 2560, 0.0f, {1, 7, 25, 53, 64, 129, 1050, 3}, "engine down n=2560 k=640"},
+            {2560, 640, 2560, 1.0f, {1050, 2}, "one wide expert beside a thin one"},
+        };
+        std::printf("Testing strata_wmma_grouped_f16 across %zu groups...\n", kGroupCases.size());
+        size_t g_passed = 0, g_skipped = 0;
+        for (const auto& gc : kGroupCases) {
+            double case_max_abs = 0.0;
+            case_seed = case_seed * 1664525u + 1013904223u;
+            const CaseStatus st = run_grouped_case(gc.N, gc.K, gc.ldy, gc.beta, gc.ne, case_seed, case_max_abs,
+                                                   &first_mismatch, failure_count);
+            if (st == CaseStatus::Passed) {
+                ++g_passed;
+                global_max_abs = std::max(global_max_abs, case_max_abs);
+            } else if (st == CaseStatus::Skipped) {
+                ++g_skipped;
+            }
+            std::printf("  group N=%4ld K=%4ld ldy=%4ld beta=%.1f count=%2zu %-34s %s\n", gc.N, gc.K, gc.ldy, gc.beta,
+                        gc.ne.size(), gc.note,
+                        st == CaseStatus::Passed ? "PASS" : st == CaseStatus::Skipped ? "SKIP" : "FAIL");
+        }
+
+        // declines: a batch narrower than two or wider than the kernarg table, an unusable shape, a bad table
+        {
+            DeviceBuffer dx(64 * 16 * 2), dw(2 * 16 * 16 * 2), dy(64 * 16 * 4);
+            int32_t off2[3] = {0, 8, 16};
+            int32_t ne2[3] = {8, 8, 8};
+            int32_t ne_bad[3] = {8, -1, 8};
+            int32_t off_bad[3] = {0, -1, 16};
+            struct GDecl {
+                int count;
+                int64_t N, K, ldy;
+                float beta;
+                const int32_t* off;
+                const int32_t* ne;
+                const void* x;
+                const char* reason;
+            };
+            const std::vector<GDecl> declines = {
+                {1, 16, 16, 16, 0.0f, off2, ne2, dx.p, "count < 2"},
+                {STRATA_WMMA_GROUP_MAX + 1, 16, 16, 16, 0.0f, off2, ne2, dx.p, "count > STRATA_WMMA_GROUP_MAX"},
+                {2, 16, 15, 16, 0.0f, off2, ne2, dx.p, "K % 16 != 0"},
+                {2, 32, 16, 16, 0.0f, off2, ne2, dx.p, "ldy < N"},
+                {2, 16, 16, 16, 0.5f, off2, ne2, dx.p, "beta not 0 or 1"},
+                {2, 16, 16, 16, 0.0f, off2, ne_bad, dx.p, "ne < 0"},
+                {2, 16, 16, 16, 0.0f, off_bad, ne2, dx.p, "off < 0"},
+                {2, 16, 16, 16, 0.0f, off2, ne2, nullptr, "null X"},
+            };
+            for (const auto& d : declines) {
+                const bool ran = strata_wmma_grouped_f16(static_cast<const uint16_t*>(d.x),
+                                                         static_cast<const uint16_t*>(dw.p),
+                                                         static_cast<float*>(dy.p), d.off, d.ne, d.count,
+                                                         d.N, d.K, d.ldy, d.beta, stream);
+                if (ran) {
+                    ++failure_count;
+                    std::fprintf(stderr, "FAIL: grouped entry point accepted a declined case (%s)\n", d.reason);
+                } else {
+                    ++g_skipped;
+                }
+            }
+            std::printf("  declines: %zu cases correctly refused\n", declines.size());
+        }
+        if (g_passed == 0) {
+            std::fprintf(stderr, "WMMA grouped parity FAILED: no group case ran (all declined)\n");
+            return 1;
+        }
+        std::printf("  grouped: %zu passed, %zu skipped\n", g_passed, g_skipped);
+    }
+
+    // ------------------------------------------------------------------
+    // Accuracy at the engine's own shapes (random inputs, sampled CPU reference)
+    // ------------------------------------------------------------------
+    {
+        struct EngineCase { int64_t T, N, K, ldy; const char* note; };
+        const std::vector<EngineCase> kEngineCases = {
+            {1, 1280, 2560, 1280, "engine gate/up, single row"},
+            {64, 1280, 2560, 1280, "engine gate/up, one m-tile"},
+            {256, 1280, 2560, 1280, "engine gate/up"},
+            {1050, 1280, 2560, 1280, "engine gate/up, widest traced expert"},
+            {64, 2560, 640, 2560, "engine down, one m-tile"},
+            {1050, 2560, 640, 2560, "engine down, widest traced expert"},
+        };
+        std::printf("Testing accuracy at the engine's shapes (random fp16, sampled CPU reference; the\n"
+                    "grouped path is covered bitwise by the group cases above)...\n");
+        // shared, sized for the widest case: X 1050x2560, W 2x(1280x2560), Y 1050x2560 (ldy 2560)
+        DeviceBuffer ex((size_t) 1050 * 2560 * sizeof(uint16_t));
+        DeviceBuffer ew((size_t) 2 * 2560 * 2560 * sizeof(uint16_t));
+        DeviceBuffer ey(((size_t) 1050 * 2560 + 16) * sizeof(float));
+        size_t e_passed = 0, e_skipped = 0;
+        for (const auto& ec : kEngineCases) {
+            for (bool grouped : {false}) {
+                double case_max_abs = 0.0;
+                case_seed = case_seed * 1664525u + 1013904223u;
+                const CaseStatus st = run_engine_shape_case(ex, ew, ey, stream, ec.T, ec.N, ec.K, ec.ldy, grouped,
+                                                            case_seed, case_max_abs, &first_mismatch, failure_count);
+                if (st == CaseStatus::Passed) { ++e_passed; global_max_abs = std::max(global_max_abs, case_max_abs); }
+                else if (st == CaseStatus::Skipped) ++e_skipped;
+                std::printf("  %-9s T=%5ld N=%5ld K=%5ld ldy=%5ld %-32s %s (max_abs %.3e)\n",
+                            grouped ? "grouped" : "single", ec.T, ec.N, ec.K, ec.ldy, ec.note,
+                            st == CaseStatus::Passed ? "PASS" : st == CaseStatus::Skipped ? "SKIP" : "FAIL",
+                            case_max_abs);
+            }
+        }
+        std::printf("  engine shapes: %zu passed, %zu skipped\n", e_passed, e_skipped);
     }
 
     HIP_CHECK(hipStreamDestroy(stream));

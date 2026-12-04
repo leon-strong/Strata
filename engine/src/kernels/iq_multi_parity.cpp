@@ -7,13 +7,27 @@
 // (1) iq_mmvq, every format it takes, ncols 1..8 and 11 (the > 8 split): the new output must be BITWISE equal to
 //     the old one (iq_set_old_kernels), and within float rounding of a double reference built from the GPU's own
 //     dequantizer (validated against gguf-py by iq_parity) and the dequantized q8_1 activations - a gross-error
-//     guard, not the contract.
+//     guard, not the contract.  That reference uses dq_tq2_t's fp16 codebook, so TQ2_T's decode - which reads the
+//     int8 codebook of PR #928 (tq_lut_i8) - is held to the PR's own bound, 3e-2 relative L1.
 // (2) native_expert_grouped, every gate/up format with the down formats: groups of 0..11 entries (more than a pass
 //     of GRP_NC), unused grid rows (cap_groups > groups), scattered destinations; bitwise, new vs old, the rows it
 //     must not write included.
 //
 // Random bytes are valid codes for every format here (all grid indices are in range); only the fp16 block scales
 // are set, small enough that the grouped path's SwiGLU output keeps a finite fp16 q8_1 scale.
+//
+// The trellis types (144 TQ2_T, 145 TQK6, 146 TQK7) are in both lists.  They are decode-once formats
+// (Split<144|145|146>), and random bytes are valid codes for all three too - tq2t_hyb masks its hash to 11 bits,
+// so every index is in [0, 2048) - which is the only reason they can be covered here at all: there is no trellis
+// *encoder* (ggml's from_float is null for them and ggml_quantize_chunk cannot synthesise one), so
+// `native_expert_parity --synthetic TQ2_T/TQ2_T` is not a thing.  The real-weight gates are the manual commands
+// in native_expert_parity.cpp's header (Gyro-M's pack for 144; a Gyro-S pack for 145/146):
+//
+//     build/native_expert_parity <path to the Gyro-M GGUF>
+//
+// baseline cpu rel 1.12e-02 / gpu rel 1.14e-02 / cpu-gpu 8.84e-08; it prints the bitwise comparison that
+// gates the decode-once kernels on real weights ("gpu decode-once vs per-entry kernels").  This test is the
+// synthetic one.
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -66,10 +80,15 @@ const char* name_of(int t) {
         case 13: return "Q5_K";
         case 7: return "Q5_1";
         case 8: return "Q8_0";
+        case 144: return "TQ2_T";
+        case 145: return "TQK6";
+        case 146: return "TQK7";
         default: return "?";
     }
 }
-int block_values(int t) { return (t == 20 || t == 7 || t == 8) ? 32 : t == 42 ? 64 : 256; }
+int block_values(int t) {
+    return (t == 20 || t == 7 || t == 8) ? 32 : t == 42 ? 64 : (t == 144 || t == 145 || t == 146) ? 128 : 256;
+}
 
 // `rows` rows of `n` values of format t: random bytes, then a finite fp16 scale in every block
 std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& rng) {
@@ -165,7 +184,11 @@ void check_mmvq(int t, int n_in, int n_out, cudaStream_t s, std::mt19937& rng) {
             }
         const double rel = num / (den + 1e-30);
         worst = std::max(worst, rel);
-        if (diff != 0 || !finite || !(rel < 1e-2)) {
+        // The trellis types' decode reads the int8 codebook (tq_lut_i8), lossy against the reference's fp16 one
+        // by the PR's measured rel-L1 9.5e-3 (its bound <3e-2); every other kernel here is bit-faithful to its
+        // dequantizer.
+        const double tol = (t == 144 || t == 145 || t == 146) ? 3e-2 : 1e-2;
+        if (diff != 0 || !finite || !(rel < tol)) {
             std::printf("  %-8s %5d x %5d  ncols %2d: %zu outputs differ from the old kernel, ref rel %.2e%s  FAIL\n",
                         name_of(t), n_out, n_in, nc, diff, rel, finite ? "" : ", non-finite");
             ++bad;
@@ -431,13 +454,17 @@ int main(int argc, char** argv) {
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(18);
-    for (int t : {16, 17, 18, 20, 21, 22, 23, 29, 42, 12, 13, 7, 8}) {
+    for (int t : {16, 17, 18, 20, 21, 22, 23, 29, 42, 12, 13, 7, 8, 144, 145, 146}) {
         check_mmvq(t, 2560, 67, s, rng);   // the model's n_embd; 67 rows: a partial block of 4 rows
         check_mmvq(t, 1024, 5, s, rng);
     }
-    for (int gu : {16, 17, 18, 21, 22, 23, 29, 42}) {
+    for (int gu : {16, 17, 18, 21, 22, 23, 29, 42, 144, 145}) {
         for (int dt : {20, 42}) check_grouped(gu, dt, 2560, 640, s, rng);   // the model's shape
         check_grouped(gu, 23, 1024, 512, s, rng);                           // IQ4_XS down needs n_ff % 256 == 0
+        // The real pairs: Gyro-M is TQ2_T / TQ2_T, Gyro-S is TQK6 gate/up with TQK7 down (the down trellis multi
+        // kernel exists only for a trellis gu, so without these lines the decode-once down path has no gate).
+        if (gu == 144) check_grouped(144, 144, 2560, 640, s, rng);
+        if (gu == 145) check_grouped(145, 146, 2560, 640, s, rng);
     }
     // UD-Q4_K_XL (run with STRATA_KQ_SPLIT=1 to compare the Split path with the old kernels; STRATA_EXPERT_V2K=0 / 1 picks
     // the generic multi kernel or the V2K one on gfx12: both are bitwise the old kernels)

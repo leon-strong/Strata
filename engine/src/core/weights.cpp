@@ -3,6 +3,7 @@
 #include <vector>
 #include <cmath>
 
+#include "strata/core/requant.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/platform/memory.hpp"
 
@@ -14,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #if defined(_WIN32)
 #include <io.h>
@@ -90,6 +92,95 @@ bool read_at(std::FILE* f, uint64_t off, void* dst, size_t n, std::string& err, 
     return true;
 }
 
+// ---- STRATA_DENSE_IQ4 at this site: the pack's QUANTIZED dense rows --------------------------------
+//
+// The pack rows the engine decodes through the canonical S-form (`code_bits != 0`) are the ones this loader
+// can rewrite without touching a consumer: every one of them is read by `gemv_quantized` -> `s_gemv_*`, which
+// takes its form from the `WeightRef`.  The pack's BF16/F32 dense rows are NOT here: `gr_read`, the indexer
+// and `ssm_alpha/beta` read them as bf16 (`block_layer_pre` asserts `WeightKind::Bf16InF32`), so requantizing
+// them needs those kernels rewritten - a different change, deliberately not this one.
+//
+// `pool_bytes` SIZES and `load` REWRITES, and they MUST agree: an arena sized for one layout and filled with
+// another is a device write past the end of the arena.  They therefore share this one predicate and the one
+// `iq4_plane_bytes` size below.
+bool sform_requantizable(const IndexRow& r) {
+    if (!dense_iq4_enabled()) return false;
+    if (r.code_bits != 2 && r.code_bits != 4 && r.code_bits != 8) return false;
+    if (r.ne0 <= 0 || r.ne1 <= 0) return false;
+    if (r.ne0 % 32 != 0) return false;                       // the IQ4_NL output is 32-wide blocks
+    if (r.group_elems <= 0 || r.ne0 % r.group_elems != 0) return false;
+    if (r.codes_bytes == 0 || r.scales_bytes == 0 || r.dst_bytes == 0) return false;
+    if ((uint64_t) r.ne0 % r.group_elems != 0) return false;
+    // the source row must be a whole number of plane elements, like the segment builder requires
+    if (r.codes_bytes % (uint64_t) r.ne1 != 0 || r.scales_bytes % (uint64_t) r.ne1 != 0) return false;
+    if (r.name.find("ple") != std::string::npos) return false;               // PLE key/value: untouched
+    if (r.name.find("ffn_gate_inp") != std::string::npos) return false;      // routers: untouched
+    return true;
+}
+
+/// Bytes the requantized arena slots take: 16 B of codes + 4 B of f32 scale per 32 elements, per row.
+uint64_t iq4_plane_bytes(const IndexRow& r) {
+    return (uint64_t) r.ne1 * ((uint64_t) r.ne0 / 32) * 20;
+}
+
+/// Host decode of the pack's canonical S-form planes, transcribed from `s_gemv_q8_split_kernel`
+/// (src/kernels/cuda/s_gemv.cu): element `i`'s code is the `code_bits` field at bit
+/// `(i % per_byte) * code_bits` of byte `i / per_byte`, and the value is `decode(code) * scale + offset`.
+/// The codebook is `kvalues_iq4nl` for `codebook == Iq4Nl` and `code + code_bias` otherwise.
+const signed char kIq4NlCode[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+void sform_decode_rows(const uint8_t* codes, const float* scales, const float* offsets, int64_t rows, int64_t cols,
+                       const IndexRow& r, float* out) {
+    const int per_byte = 8 / r.code_bits;
+    const int mask = (1 << r.code_bits) - 1;
+    const int64_t codes_per_row = cols / per_byte;
+    const int64_t n_groups = cols / r.group_elems;
+    for (int64_t o = 0; o < rows; ++o) {
+        const uint8_t* c = codes + o * codes_per_row;
+        const float* s = scales + o * n_groups;
+        const float* off = offsets ? offsets + o * n_groups : nullptr;
+        float* y = out + o * cols;
+        for (int64_t g = 0; g < n_groups; ++g) {
+            const float d = s[g];
+            const float b = off ? off[g] : 0.0f;
+            for (int64_t j = 0; j < r.group_elems; ++j) {
+                const int64_t i = g * r.group_elems + j;
+                const int code = (c[i / per_byte] >> ((int) (i % per_byte) * r.code_bits)) & mask;
+                const float cv = r.codebook ? (float) kIq4NlCode[code & 0xF] : (float) (code + r.code_bias);
+                y[i] = cv * d + b;
+            }
+        }
+    }
+}
+
+/// Quantize `rows` x `cols` f32 to IQ4_NL and split ggml's blocks into the engine's canonical planes: the
+/// codes plane (16 B per 32 elements, packed low-nibble-first exactly as `s_gemv` reads it) and the f32
+/// scales plane.  The nibble split mirrors `tools/canonical_xcheck.py`'s `to_s4_iq4_nl`.
+void iq4_to_planes(const float* f32, int64_t rows, int64_t cols, std::vector<uint8_t>& codes,
+                   std::vector<float>& scales) {
+    const int64_t blocks_per_row = cols / 32;
+    codes.resize((size_t) rows * (size_t) blocks_per_row * 16);
+    scales.resize((size_t) rows * (size_t) blocks_per_row);
+    std::vector<uint8_t> blocks((size_t) rows * (size_t) blocks_per_row * 18);
+    ggml_quantize_chunk(GGML_TYPE_IQ4_NL, f32, blocks.data(), 0, rows, cols, nullptr);
+    for (int64_t o = 0; o < rows; ++o) {
+        for (int64_t b = 0; b < blocks_per_row; ++b) {
+            const uint8_t* blk = blocks.data() + (size_t) (o * blocks_per_row + b) * 18;
+            uint16_t d;
+            std::memcpy(&d, blk, 2);
+            scales[(size_t) (o * blocks_per_row + b)] = strata::kernels::f32_from_f16(d);
+            uint8_t* cd = codes.data() + (size_t) (o * blocks_per_row + b) * 16;
+            const uint8_t* qs = blk + 2;   // qs[j]: element j in the low nibble, element j+16 in the high
+            for (int k = 0; k < 8; ++k)
+                cd[k] = (uint8_t) ((qs[2 * k] & 0x0F) | ((qs[2 * k + 1] & 0x0F) << 4));
+            for (int k = 8; k < 16; ++k) {
+                const int j = 2 * (k - 8);
+                cd[k] = (uint8_t) ((qs[j] >> 4) | ((qs[j + 1] >> 4) << 4));
+            }
+        }
+    }
+}
+
 }  // namespace
 
 bool WeightTable::pool_bytes(const std::string& pack_dir, uint64_t& out, std::string& err,
@@ -101,6 +192,9 @@ bool WeightTable::pool_bytes(const std::string& pack_dir, uint64_t& out, std::st
     out = 0;
     uint64_t pool = 0, compact = 0;
     int align = 0;
+    // STRATA_DENSE_IQ4 requantizes some rows, so the pack's own `pool` size is no longer what the arena
+    // costs: the compacted layout must be used whenever the requant is on, even with an empty skip set.
+    const bool compacting = skip != nullptr || dense_iq4_enabled();
     while (std::fgets(line, sizeof line, f)) {
         if (line[0] == '#') {
             unsigned long long p = 0;
@@ -108,19 +202,28 @@ bool WeightTable::pool_bytes(const std::string& pack_dir, uint64_t& out, std::st
             if (std::sscanf(line, "# align %d pool %llu tensors %d", &a, &p, &tensors) == 3) { pool = p; align = a; }
             continue;
         }
-        if (skip == nullptr) continue;
+        if (!compacting) continue;
         char name[256] = {0};
-        unsigned long long dst_bytes = 0, dummy = 0;
-        int i1 = 0, i2 = 0;
-        if (std::sscanf(line, "%255s %d %d %llu %llu %llu %llu", name, &i1, &i2, &dummy, &dummy, &dummy, &dst_bytes) != 7)
+        unsigned long long src_off = 0, src_bytes = 0, dst_off = 0, dst_bytes = 0;
+        unsigned long long codes_bytes = 0, scales_bytes = 0;
+        long long ne0 = 0, ne1 = 0;
+        int file = 0, kind = 0, code_bits = 0, code_bias = 0, group_elems = 0, codebook = 0, has_offset = 0;
+        if (std::sscanf(line, "%255s %d %d %llu %llu %llu %llu %lld %lld %d %d %d %d %d %llu %llu",
+                        name, &file, &kind, &src_off, &src_bytes, &dst_off, &dst_bytes, &ne0, &ne1, &code_bits,
+                        &code_bias, &group_elems, &codebook, &has_offset, &codes_bytes, &scales_bytes) != 16)
             continue;
-        if (skip->count(name)) continue;
+        if (skip != nullptr && skip->count(name)) continue;
+        IndexRow r;
+        r.ne0 = ne0; r.ne1 = ne1; r.code_bits = code_bits; r.group_elems = group_elems;
+        r.codes_bytes = codes_bytes; r.scales_bytes = scales_bytes; r.dst_bytes = dst_bytes;
+        r.name = name;
+        const uint64_t bytes = sform_requantizable(r) ? iq4_plane_bytes(r) : dst_bytes;
         const uint64_t a = align > 0 ? (uint64_t) align : 256;
-        compact += (dst_bytes + a - 1) / a * a;
+        compact += (bytes + a - 1) / a * a;
     }
     std::fclose(f);
     if (pool == 0) { err = "no '# align ... pool ...' header in " + path; return false; }
-    out = skip ? compact : pool;
+    out = compacting ? compact : pool;
     return true;
 }
 
@@ -309,15 +412,18 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
 
     if (pool == 0 || rows.empty()) { err = "index.txt has no header or no rows"; return false; }
     // Plan v0.3 P1: a skip set compacts the arena.  Kept rows are re-placed in index order at the index's
-    // alignment; skipped rows keep their metadata and get no bytes.
+    // alignment; skipped rows keep their metadata and get no bytes.  STRATA_DENSE_IQ4 also compacts (even
+    // with no skip set), because a requantized row takes fewer bytes and they must be re-placed.
+    const bool compacting = skip != nullptr || dense_iq4_enabled();
     std::vector<bool> skipped(rows.size(), false);
-    if (skip != nullptr) {
+    if (compacting) {
         const uint64_t a = align > 0 ? (uint64_t) align : 256;
         uint64_t at = 0;
         for (size_t i = 0; i < rows.size(); ++i) {
-            if (skip->count(rows[i].name)) { skipped[i] = true; continue; }
+            if (skip != nullptr && skip->count(rows[i].name)) { skipped[i] = true; continue; }
             rows[i].dst_off = at;
-            at += (rows[i].dst_bytes + a - 1) / a * a;
+            const uint64_t bytes = sform_requantizable(rows[i]) ? iq4_plane_bytes(rows[i]) : rows[i].dst_bytes;
+            at += (bytes + a - 1) / a * a;
         }
         pool = at;
     }
@@ -358,6 +464,8 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
 
     const double t_read0 = now_ms();
     double upload_ms = 0;
+    uint64_t pack_requant_before = 0, pack_requant_after = 0;
+    size_t pack_requant_tensors = 0;
     for (size_t row_i = 0; row_i < rows.size(); ++row_i) {
         const IndexRow& r = rows[row_i];
         if (skipped[row_i]) {
@@ -406,6 +514,87 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                 if (rows[j].file == r.file && !skipped[j])
                     strata::platform::advise_willneed(fileno(cur), rows[j].src_off, rows[j].src_bytes);
 #endif
+        }
+
+        // ---- STRATA_DENSE_IQ4: rewrite a canonical quantized dense row as IQ4_NL planes.  The row is
+        // decoded on the host through the same S-form decode `s_gemv` performs, requantized with ggml's own
+        // IQ4_NL quantizer, and stored as codes + f32 scales.  A row this cannot handle keeps its original
+        // bytes and type; it is never a load failure.
+        if (sform_requantizable(r)) {
+            const int64_t n_groups = r.ne0 / r.group_elems;
+            const uint64_t codes_row = (uint64_t) (r.ne0 / (8 / r.code_bits));
+            const uint64_t src_scale_bytes = r.scales_fp16 ? r.scales_bytes / 2 : r.scales_bytes;
+            std::vector<uint8_t> src((size_t) r.src_bytes);
+            if (!read_at(cur, r.src_off, src.data(), src.size(), err, r.name.c_str())) {
+                cudaFreeHost(stage_in); cudaFreeHost(stage_out);
+                return false;
+            }
+            const uint8_t* src_scales = src.data() + r.codes_bytes;
+            std::vector<float> scales((size_t) r.ne1 * (size_t) n_groups);
+            if (r.scales_fp16) {
+                for (size_t i = 0; i < scales.size(); ++i)
+                    scales[i] = strata::kernels::f32_from_f16(
+                        (uint16_t) (src_scales[2 * i] | (src_scales[2 * i + 1] << 8)));
+            } else {
+                std::memcpy(scales.data(), src_scales, scales.size() * sizeof(float));
+            }
+            std::vector<float> offsets;
+            if (r.has_offset) {
+                offsets.resize(scales.size());
+                std::memcpy(offsets.data(), src.data() + r.codes_bytes + src_scale_bytes,
+                            offsets.size() * sizeof(float));
+            }
+            const uint64_t out_codes_bytes = (uint64_t) r.ne1 * (uint64_t) (r.ne0 / 32) * 16;
+            const uint64_t out_scales_bytes = (uint64_t) r.ne1 * (uint64_t) n_groups * 4;
+            const int64_t chunk = (std::max<int64_t>)(1, (int64_t) (CHUNK / ((uint64_t) r.ne0 * sizeof(float))));
+            std::vector<float> f32((size_t) chunk * (size_t) r.ne0);
+            std::vector<uint8_t> out_codes;
+            std::vector<float> out_scales;
+            for (int64_t r0 = 0; r0 < r.ne1; r0 += chunk) {
+                const int64_t n = (std::min<int64_t>)(chunk, r.ne1 - r0);
+                sform_decode_rows(src.data() + (size_t) r0 * codes_row, scales.data() + (size_t) r0 * n_groups,
+                                  r.has_offset ? offsets.data() + (size_t) r0 * n_groups : nullptr, n, r.ne0, r,
+                                  f32.data());
+                iq4_to_planes(f32.data(), n, r.ne0, out_codes, out_scales);
+                const uint64_t codes_at = (uint64_t) r0 * (uint64_t) (r.ne0 / 32) * 16;
+                const uint64_t scales_at = (uint64_t) r0 * (uint64_t) n_groups * 4;
+                const double u0 = now_ms();
+                if (cudaMemcpy(dst_base + r.dst_off + codes_at, out_codes.data(), out_codes.size(),
+                               cudaMemcpyHostToDevice) != cudaSuccess ||
+                    cudaMemcpy(dst_base + r.dst_off + out_codes_bytes + scales_at, out_scales.data(),
+                               out_scales.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "cudaMemcpy failed for the requantized " + r.name;
+                    cudaFreeHost(stage_in); cudaFreeHost(stage_out);
+                    return false;
+                }
+                upload_ms += now_ms() - u0;
+            }
+            WeightRef wr;
+            wr.data = dst_base + r.dst_off;
+            wr.bytes = out_codes_bytes + out_scales_bytes;
+            wr.ne0 = r.ne0;
+            wr.ne1 = r.ne1;
+            wr.elements = r.ne0 * (r.ne1 > 0 ? r.ne1 : 1);
+            wr.kind = WeightKind::Verbatim;
+            wr.code_bits = 4;
+            wr.code_bias = 0;
+            wr.group_elems = 32;
+            wr.codebook_iq4nl = true;
+            wr.has_offset = false;
+            wr.codes_bytes = out_codes_bytes;
+            wr.scales_bytes = out_scales_bytes;
+            wr.offset_bytes = 0;
+            wr.src_off = r.src_off;
+            wr.src_bytes = r.src_bytes;
+            wr.file_id = r.file;
+            wr.scales_fp16 = r.scales_fp16 != 0;
+            wr.act_kind = 0;
+            table_[r.name] = wr;
+            ++report_.tensors;
+            pack_requant_before += r.dst_bytes;
+            pack_requant_after += wr.bytes;
+            ++pack_requant_tensors;
+            continue;
         }
 
         // ---- the segment list: what this tensor's bytes are, plane by plane, in both forms
@@ -593,6 +782,14 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     cudaFreeHost(stage_in);
     cudaFreeHost(stage_out);
 
+    if (pack_requant_tensors > 0)
+        std::fprintf(stderr, "strata generate: pack dense requantized to IQ4_NL (%zu tensors, %.1f MiB, "
+                             "-%.1f MiB)\n",
+                     pack_requant_tensors, (double) pack_requant_after / 1048576.0,
+                     (double) (pack_requant_before - pack_requant_after) / 1048576.0);
+    else if (dense_iq4_enabled())
+        std::fprintf(stderr, "strata generate: STRATA_DENSE_IQ4: this pack has no quantized dense row to "
+                             "requantize (0 rows; its dense rows are BF16/F32, which bf16 consumers read)\n");
     report_.arena_bytes = pool;
     report_.read_ms = now_ms() - t_read0 - upload_ms;
     report_.upload_ms = upload_ms;

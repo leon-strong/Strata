@@ -2,6 +2,7 @@
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/requant.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <exception>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace strata::core {
@@ -122,8 +124,29 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             err = "native head: truncated output.weight payload";
             return false;
         }
+        // STRATA_HEAD_IQ4: this is its own knob (see requant.hpp) because the head shapes the output
+        // distribution directly.  The requant is per tensor and never fails the load: a head it cannot handle
+        // keeps its original type and bytes.
+        int out_type = (int) tensor->type;
+        uint64_t out_bytes = bytes;
+        std::vector<uint8_t> requantized;
+        const bool requant = strata::core::head_iq4_enabled() &&
+                             strata::core::requantizable(out_type, GGML_TYPE_IQ4_NL, n_in);
+        if (requant) {
+            std::string why;
+            if (strata::core::requantize_rows_append(out_type, (const uint8_t*) gguf.tensor_data(*tensor), n_out, n_in,
+                                                     GGML_TYPE_IQ4_NL, requantized, why)) {
+                out_type = (int) GGML_TYPE_IQ4_NL;
+                out_bytes = strata::kernels::native_mmvq_weight_bytes(out_type, (int) n_in, (int) n_out);
+            } else {
+                std::fprintf(stderr, "strata generate: STRATA_HEAD_IQ4 keeps the head at its native type (%s)\n",
+                             why.c_str());
+                requantized.clear();
+            }
+        }
         void* weights = nullptr;
         void* scratch = nullptr;
+        const void* host_src = requantized.empty() ? gguf.tensor_data(*tensor) : requantized.data();
         void* host = nullptr;
         int dev0 = -1;
         if (cudaGetDevice(&dev0) != cudaSuccess) { (void) cudaGetLastError(); dev0 = -1; }
@@ -219,20 +242,20 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         // spill whole; every logits row then reads it over PCIe (about 18 ms per row at 28 GB/s), so decode is slower, but the start works.  Taken only when the
         // allocation in VRAM fails (or STRATA_HEAD_HOST=1 asks for it); the GEMV kernels read the same pointer either way.  Q5_K and the plain MMVQ types: the
         // repacked Q6_K / SM60 layouts rewrite the weights in place and stay in VRAM.
-        cudaError_t status = ask_host ? cudaErrorMemoryAllocation : cudaMalloc(&weights, bytes);
+        cudaError_t status = ask_host ? cudaErrorMemoryAllocation : cudaMalloc(&weights, out_bytes);
         bool discrete = false;
         { int d = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&d) == cudaSuccess && cudaGetDeviceProperties(&pr, d) == cudaSuccess) discrete = strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0); else (void) cudaGetLastError(); }
         if (status != cudaSuccess && discrete && std::getenv("STRATA_HEAD_HOST_OFF") == nullptr && !strata::kernels::native_q6_k_packed_enabled()) {
             (void) cudaGetLastError();
             void* hp = nullptr;
             void* dp = nullptr;
-            if (cudaHostAlloc(&hp, bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess && cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess) {
-                std::memcpy(hp, gguf.tensor_data(*tensor), bytes);
+            if (cudaHostAlloc(&hp, out_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess && cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess) {
+                std::memcpy(hp, host_src, out_bytes);
                 host = hp;
                 weights = dp;
                 status = cudaSuccess;
                 std::fprintf(stderr, "strata generate: short of GPU memory: the output head (%llu MiB) stays in pinned host memory and is read over PCIe for every logits row: "
-                                     "decode is slower%s", (unsigned long long) (bytes >> 20), "\n");
+                                     "decode is slower%s", (unsigned long long) (out_bytes >> 20), "\n");
             } else {
                 if (hp) cudaFreeHost(hp);
                 (void) cudaGetLastError();
@@ -242,7 +265,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             status = cudaMalloc(&scratch, strata::kernels::native_q8_1_bytes((int) n_in, 1));
         strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
         if (status == cudaSuccess && host == nullptr)
-            status = cudaMemcpy(weights, gguf.tensor_data(*tensor), bytes, cudaMemcpyHostToDevice);
+            status = cudaMemcpy(weights, host_src, out_bytes, cudaMemcpyHostToDevice);
         if (status != cudaSuccess) {
             if (host) cudaFreeHost(host);
             weights = host ? nullptr : weights;
@@ -251,14 +274,17 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             err = std::string("native head upload: ") + cudaGetErrorString(status);
             return false;
         }
+        if (out_type == (int) GGML_TYPE_IQ4_NL && out_bytes < bytes)
+            std::fprintf(stderr, "strata generate: head requantized to IQ4_NL (%.1f MiB, -%.1f MiB)\n",
+                         (double) out_bytes / 1048576.0, (double) (bytes - out_bytes) / 1048576.0);
         weights_ = weights;
         host_ = host;
         { int d = -1; if (cudaGetDevice(&d) == cudaSuccess) device_ = d; }
         scratch_ = scratch;
-        bytes_ = bytes;
+        bytes_ = out_bytes;
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
-        type_ = (int) tensor->type;
+        type_ = out_type;
         if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix

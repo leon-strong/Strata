@@ -249,6 +249,22 @@ elseif(STRATA_ENABLE_HIP)
   set(_strata_gpu_runtime_target strata_hip_runtime)
   set(_strata_gpu_blas_target ${STRATA_HIP_BLAS_TARGETS})
   set(_strata_gpu_include_directories ${STRATA_HIP_COMPAT_INCLUDE_DIR})
+  # AMD tensor cores (ROCWMMA 16x16x16 FP16) for the optional QSA WMMA scorer arm.  An installed rocWMMA is
+  # found by its package; a vendored copy is named directly.  Without either the arm compiles out and
+  # qsa_block_scores_wmma refuses at runtime - the warp kernel stays the fallback, nothing else changes.
+  set(STRATA_ROCWMMA_INCLUDE_DIR "" CACHE PATH "rocWMMA include directory (the one holding rocwmma/rocwmma.hpp)")
+  if(NOT STRATA_ROCWMMA_INCLUDE_DIR)
+    find_package(rocWMMA CONFIG QUIET)
+    if(rocWMMA_FOUND)
+      set(STRATA_ROCWMMA_INCLUDE_DIR ${rocWMMA_INCLUDE_DIR})
+    endif()
+  endif()
+  if(STRATA_ROCWMMA_INCLUDE_DIR)
+    list(APPEND _strata_gpu_include_directories ${STRATA_ROCWMMA_INCLUDE_DIR})
+    message(STATUS "Strata: ROCWMMA includes at ${STRATA_ROCWMMA_INCLUDE_DIR} (the QSA WMMA arm compiles in)")
+  else()
+    message(STATUS "Strata: no ROCWMMA includes - the QSA WMMA arm compiles out (the warp kernel is the fallback)")
+  endif()
 endif()
 
 # Warnings live on an INTERFACE target the project's own code links, NOT in add_compile_options: applied
@@ -433,6 +449,13 @@ if(STRATA_BUILD_TESTS)
   add_executable(gguf_split_test tests/core/gguf_split_test.cpp)
   target_link_libraries(gguf_split_test PRIVATE strata_artifact)
   add_test(NAME gguf_split_test COMMAND gguf_split_test)
+  # the load-time requantizer's parallel row loop: the split must be byte-identical to the serial form (a
+  # wrong split would silently ship different weights), and it is why a load is not 8 minutes (requant.hpp)
+  add_executable(requant_test src/core/requant_test.cpp)
+  target_include_directories(requant_test PRIVATE include)
+  target_link_libraries(requant_test PRIVATE ggml-base ggml-cpu)
+  add_test(NAME requant_test COMMAND requant_test)
+
   # the model families (qwen4exp, qwen35moe): the guards, the geometry from metadata, the layout tables (synthetic)
   add_executable(model_family_test tests/core/model_family_test.cpp)
   target_link_libraries(model_family_test PRIVATE strata_artifact)
@@ -828,7 +851,9 @@ if(STRATA_NATIVE_EXPERTS)
   if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     if(TARGET ggml-cpu)   # (both read ggml's headers and run ggml-cpu as the reference)
     add_executable(native_expert_parity src/kernels/native_expert_parity.cpp)
-    target_include_directories(native_expert_parity PRIVATE ${_strata_gpu_include_directories})
+    # third_party/ggml: the trellis block structs and codebook (the formats are Strata's own now); src/kernels/cpu:
+    # tq_states.hpp, the state extraction its float reference uses on a ggml without the trellis types.
+    target_include_directories(native_expert_parity PRIVATE ${_strata_gpu_include_directories} third_party/ggml src/kernels/cpu)
     # strata_engine: the --load-check mode runs the engine's start-up checks (NativeDense, check_experts_gguf)
     target_link_libraries(native_expert_parity PRIVATE strata_engine strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
     add_executable(native_expert_bench src/kernels/native_expert_bench.cpp)

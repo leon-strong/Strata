@@ -53,3 +53,47 @@ inline bool strata_pf_padded_gemm_available() { return false; }
 bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
                            int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
                            void* stream = nullptr);
+
+/// The same product for a *group* of experts in ONE launch.  Expert `i` of the group has its activation rows at
+/// `X_base + off[i]*K` (ne[i] rows of K elements, row-major), its weight at `W_base + i*N*K` (N rows of K - the
+/// group's weight slots are contiguous in that order) and its fp32 output at `Y_base + off[i]*ldy` (ne[i] rows of
+/// ldy).  `off` and `ne` are HOST arrays of `count` entries, copied into the launch's argument block: they are the
+/// same for every block, so they live in the constant kernarg segment.
+///
+/// This is `strata_wmma_gemm_f16`'s 64x64x16 four-wave tile with the expert chosen by blockIdx.z, so every
+/// element's accumulation order is that kernel's, unchanged - see gemm_wmma_grouped_4w.  What the group buys is
+/// occupancy: one expert's gate/up product is ceil(N/64) tiles of 128 threads (20 at n=1280), a fifth of this
+/// card's CUs, while the group's tiles fill it.
+///
+/// Returns true if the launch happened, false if the shape, the count or the device is unsupported (the caller
+/// keeps its per-expert path - nothing is computed here on a false return).
+bool strata_wmma_grouped_f16(const uint16_t* X_base, const uint16_t* W_base, float* Y_base,
+                             const int32_t* off, const int32_t* ne, int count,
+                             int64_t N, int64_t K, int64_t ldy, float beta = 0.0f,
+                             void* stream = nullptr);
+
+/// The fused trellis expert GEMM (STRATA_PF_TQ_GEMM=1, opt-in): the products of strata_wmma_grouped_f16, with each
+/// expert's weights decoded from its packed blob (ggml 144 / 145 / 146) into the tile's LDS panel instead of read
+/// back as fp16 - an expert's fp16 weights never reach memory (for Gyro-M, 2 x 9.83 MB of traffic an expert).
+/// `blob[i]` is expert i's packed expert blob, the bytes the dequantizer reads; `gate_off` / `up_off` / `down_off`
+/// are the role offsets inside it.  X and Y are the group's rows and fp32 output as in the grouped product.
+///
+/// gu: n_ff gate rows and n_ff up rows, interleaved (row 2r = gate r, 2r + 1 = up r) - the ring's layout.
+/// down: n_embd rows of the down matrix.  False (nothing launched) for an unsupported type, shape or device.
+bool strata_wmma_grouped_tq_gu(const uint8_t* const* blob, int type, int64_t gate_off, int64_t up_off,
+                               const uint16_t* X_base, float* Y_base, const int32_t* off, const int32_t* ne,
+                               int count, int64_t n_ff, int64_t n_embd, int64_t ldy, float beta = 0.0f,
+                               void* stream = nullptr);
+bool strata_wmma_grouped_tq_down(const uint8_t* const* blob, int type, int64_t down_off,
+                                 const uint16_t* X_base, float* Y_base, const int32_t* off, const int32_t* ne,
+                                 int count, int64_t n_ff, int64_t n_embd, int64_t ldy, float beta = 0.0f,
+                                 void* stream = nullptr);
+/// May the fused entry points run for this layout?  A gfx11 device and whole panels for the role: the trellis types
+/// need 128-value panels on both K widths; the IQ types need a 256-value superblock (IQ2_S / IQ3_XXS / IQ4_XS) or a
+/// 128-value panel (IQ4_NL / Q2_0) on the product's K (`down` picks n_ff, else n_embd).  The caller must ask BEFORE
+/// it stops dequantizing: on false its per-expert dequantize-then-GEMM path is the only one.
+bool strata_wmma_tq_supported(int type, int64_t n_ff, int64_t n_embd, bool down = false);
+
+/// The widest group `strata_wmma_grouped_f16` accepts: the size of the per-group kernarg table.  A wider batch
+/// must be split by the caller.  (Gemm::kMaxGroupExperts is the engine-side spelling of the same bound.)
+constexpr int STRATA_WMMA_GROUP_MAX = 32;

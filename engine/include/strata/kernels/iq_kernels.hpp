@@ -40,6 +40,16 @@ void iq_embed_rows(int ggml_type, const void* table, size_t row_bytes, const int
 void iq_dequant_gu_f16(int ggml_type, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst,
                        void* stream, const float* tail = nullptr);
 
+/// The fused IQ prompt GEMM (STRATA_PF_TQ_GEMM's IQ arm, gfx11): each expert's packed IQ blocks are decoded into
+/// the WMMA tile's LDS panel by the dequantizers above, as strata_wmma_grouped_tq_* does for the trellis types.
+/// `gu`: the interleaved gate/up rows (row 2r = gate r, 2r + 1 = up r) from `gate_off` / `up_off`; else the down
+/// product's rows from `down_off`.  `K` is the weight rows' length (n_embd for gu, n_ff for down).  False (nothing
+/// launched) on a type or shape whose panels are not whole.  The caller owns the device checks (prefill.cpp asks
+/// strata_wmma_tq_supported first).
+bool iq_wmma_grouped(const uint8_t* const* blob, int type, int64_t gate_off, int64_t up_off, int64_t down_off,
+                     const uint16_t* X_base, float* Y_base, const int32_t* off, const int32_t* ne, int count,
+                     int64_t N, int64_t K, int64_t ldy, float beta, bool gu, void* stream);
+
 /// The layout of one native expert blob: [gate rows | up rows | down rows], raw GGUF blocks.
 struct NativeExpertLayout {
     int gu_type = -1, d_type = -1;

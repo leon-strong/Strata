@@ -1243,7 +1243,12 @@ struct SmallTraits<IQ4NLBlock, 4> {
 // ncols = 1 layout and keeps every column bitwise equal to a single-column call. The UPSTREAM layout is
 // llama.cpp's generic multi-column table (ncols 2-4: 4 warps; 5-8: 2 warps; always 2 rows per block): faster,
 // equal to ncols = 1 only to float rounding (the cross-warp reduction groups partial sums differently).
-bool g_multi_exact = true;   // until the upstream layout is timed on an idle GPU (plan rule: default only what is measured)
+// STRATA_MMVQ_GENERIC=1 selects it; the exact layout stays the default until the generic one is timed on the
+// target (plan rule: default only what is measured). The env is read once at process start.
+bool g_multi_exact = [] {
+    const char* v = std::getenv("STRATA_MMVQ_GENERIC");
+    return !(v != nullptr && v[0] == '1');
+}();
 // B6 STRATA_B6_MMVQ_ROWS (lab, default 0 = off): see native_mmvq_set_b6_rows
 // read at first use (not at load): a per-architecture default set at start (nv_defaults.hpp) must be seen
 int g_b6_rows = -1;

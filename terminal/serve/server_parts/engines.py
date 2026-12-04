@@ -1176,6 +1176,8 @@ class ByteTokenizer:
     """Tiny stand-in tokenizer for tests without the pack: one id per UTF-8 byte, specials as ids >= 256."""
     SPECIALS = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
 
+    max_special_len = max(len(s) for s in SPECIALS)   # PromptEncoder's scan window (the real tokenizer's too)
+
     ALWAYS = ()                                     # specials matched without parse_special (type 4, as <think>)
 
     @property

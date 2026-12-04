@@ -27,6 +27,8 @@
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 #include "strata/kernels/hip_unsloth_wmma.hpp"
 #endif
+#include "strata/kernels/iq_kernels.hpp"        // iq_row_bytes (the fused trellis GEMM's packed row size)
+#include "../kernels/cuda/tq_dequant.cuh"       // tq_block_16: the trellis fp16 decode the dequantizer runs
 
 #include <atomic>
 #include <cstring>
@@ -273,6 +275,135 @@ __global__ void gemm_wmma_64x64_4w(
     store_acc(c_acc3, n_tile + 48);
 }
 
+struct WmmaGroupRows {
+    int32_t off[STRATA_WMMA_GROUP_MAX];
+    int32_t ne[STRATA_WMMA_GROUP_MAX];
+};
+
+template <typename ElemT>
+__global__ void gemm_wmma_grouped_4w(
+    const uint16_t* __restrict__ X_base,
+    const uint16_t* __restrict__ W_base,
+    float* __restrict__ Y_base,
+    WmmaGroupRows rows,
+    int32_t m_tiles,          // the group's widest expert, in 64-row tiles: blockIdx.x = m_tile + m_tiles*n_tile
+    int64_t N, int64_t K, int64_t ldy, float beta) {
+
+    using vec_t = typename WmmaTraits<ElemT>::vec_t;
+    const int l = (int) blockIdx.z;                 // the expert's place in the group
+    const int64_t T = (int64_t) rows.ne[l];
+    if (T <= 0) return;
+    const uint16_t* __restrict__ X = X_base + (int64_t) rows.off[l] * K;
+    const uint16_t* __restrict__ W = W_base + (int64_t) l * N * K;
+    float* __restrict__ Y = Y_base + (int64_t) rows.off[l] * ldy;
+
+    // blockIdx.x walks the m tiles fastest: an expert whose rows need two m tiles reads its weight matrix twice
+    // (the second pass over a 64-row slice of it), and adjacent block ids are what makes that second read an L2
+    // hit rather than DRAM traffic.
+    const int m_tile = (int) ((uint32_t) blockIdx.x % (uint32_t) m_tiles) * 64;
+    const int n_tile = (int) ((uint32_t) blockIdx.x / (uint32_t) m_tiles) * 64;
+    // A block past its own expert's rows (or columns) does nothing: the grid is the group's widest expert, so a
+    // thin one leaves blocks that exit here.  The exit reads no memory - it costs a few hundred cycles each.
+    if (m_tile >= T || n_tile >= N) return;
+
+    const int tid = threadIdx.x;   // 0..127
+    const int wave_id = tid >> 5;  // 0..3
+    const int lane = tid & 31;     // 0..31
+    const int lane_lo = lane & 15; // 0..15
+    const int lane_hi = lane >> 4; // 0 or 1
+
+    // 4 accumulators per wave covering 4 x 16 N-subtiles
+    v8fp32 c_acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8fp32 c_acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8fp32 c_acc2 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8fp32 c_acc3 = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    // Double-buffered LDS tile: 64 rows of N x 16 elements of K (2 KB per buffer)
+    alignas(16) __shared__ ElemT b_lds[2][64][16];
+
+    // Thread mapping for cooperative loading of W into LDS (128 threads load 64x16 elements)
+    // Each thread loads 8 halfs (16 bytes = uint4)
+    const int row_in_tile = tid >> 1;     // 0..63
+    const int k_sub = (tid & 1) << 3;     // 0 or 8
+    const int actual_n = n_tile + row_in_tile;
+
+    auto load_w_into_lds = [&](int buf, int k_tile) {
+        const int actual_k = k_tile + k_sub;
+        uint4 val = {0, 0, 0, 0};
+        if (actual_n < N && actual_k < K) {
+            const void* ptr = reinterpret_cast<const void*>(W + (int64_t)actual_n * K + actual_k);
+            val = *reinterpret_cast<const uint4*>(ptr);
+        }
+        *reinterpret_cast<uint4*>(&b_lds[buf][row_in_tile][k_sub]) = val;
+    };
+
+    // Pre-fill buffer 0
+    load_w_into_lds(0, 0);
+    __syncthreads();
+
+    const int m_row = m_tile + wave_id * 16 + lane_lo;
+    int cur_buf = 0;
+
+    for (int k_tile = 0; k_tile < K; k_tile += 16) {
+        const int next_buf = 1 - cur_buf;
+        const int k_next = k_tile + 16;
+
+        // Prefetch next K-tile of W into LDS
+        if (k_next < K) {
+            load_w_into_lds(next_buf, k_next);
+        }
+
+        // Load A fragment from X for current wave's 16 M-rows
+        vec_t a_frag;
+        if (m_row < T) {
+            __builtin_memcpy(&a_frag, X + (int64_t)m_row * K + k_tile, sizeof(a_frag));
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) a_frag[i] = 0;
+        }
+
+        // Read B fragments from LDS and compute WMMA
+        vec_t b_frag0, b_frag1, b_frag2, b_frag3;
+        __builtin_memcpy(&b_frag0, &b_lds[cur_buf][0 + lane_lo][0], sizeof(vec_t));
+        __builtin_memcpy(&b_frag1, &b_lds[cur_buf][16 + lane_lo][0], sizeof(vec_t));
+        __builtin_memcpy(&b_frag2, &b_lds[cur_buf][32 + lane_lo][0], sizeof(vec_t));
+        __builtin_memcpy(&b_frag3, &b_lds[cur_buf][48 + lane_lo][0], sizeof(vec_t));
+
+        c_acc0 = WmmaTraits<ElemT>::mma(a_frag, b_frag0, c_acc0);
+        c_acc1 = WmmaTraits<ElemT>::mma(a_frag, b_frag1, c_acc1);
+        c_acc2 = WmmaTraits<ElemT>::mma(a_frag, b_frag2, c_acc2);
+        c_acc3 = WmmaTraits<ElemT>::mma(a_frag, b_frag3, c_acc3);
+
+        __syncthreads();
+        cur_buf = next_buf;
+    }
+
+    // Store C to Y (coalesced 64-byte writes per wave half)
+    const int m_tile_wave = m_tile + wave_id * 16;
+    auto store_acc = [&](const v8fp32& acc, int n_base) {
+        const int out_n = n_base + lane_lo;
+        if (out_n < N) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int out_m = m_tile_wave + 2 * i + lane_hi;
+                if (out_m < T) {
+                    float* dst = Y + (int64_t)out_m * ldy + out_n;
+                    if (beta == 0.0f) {
+                        *dst = acc[i];
+                    } else {
+                        *dst = beta * (*dst) + acc[i];
+                    }
+                }
+            }
+        }
+    };
+
+    store_acc(c_acc0, n_tile + 0);
+    store_acc(c_acc1, n_tile + 16);
+    store_acc(c_acc2, n_tile + 32);
+    store_acc(c_acc3, n_tile + 48);
+}
+
 template <typename ElemT>
 static inline bool strata_wmma_gemm_dispatch(const uint16_t* X, const uint16_t* W, float* Y,
                                              int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
@@ -322,6 +453,265 @@ bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
 #endif
     return strata_wmma_gemm_dispatch<__bf16>(X, W, Y, T, N, K, ldy, beta, stream);
 }
+// The batched arm's dispatch.  Everything the single-expert entry point refuses is refused here for the same
+// reason, plus the group's own: a batch narrower than two is not a batch (the caller's loop is cheaper), and the
+// group's row table has to fit the kernel's argument block.
+template <typename ElemT>
+static inline bool strata_wmma_grouped_dispatch(const uint16_t* X, const uint16_t* W, float* Y,
+                                                const int32_t* off, const int32_t* ne, int count,
+                                                int64_t N, int64_t K, int64_t ldy, float beta, void* stream) {
+    if (!X || !W || !Y || !off || !ne) return false;
+    if (count < 2 || count > STRATA_WMMA_GROUP_MAX) return false;
+    if (N <= 0 || K <= 0) return false;
+    if (!strata_wmma_gfx11_device()) return false;
+    if (K % 16 != 0) return false;
+    if (beta != 0.0f && beta != 1.0f) return false;
+    if (ldy <= 0) ldy = N;
+    if (ldy < N) return false;
+
+    WmmaGroupRows rows{};
+    int32_t m_tiles = 0;
+    for (int i = 0; i < count; ++i) {
+        if (off[i] < 0 || ne[i] < 0) return false;
+        rows.off[i] = off[i];
+        rows.ne[i] = ne[i];
+        const int32_t mt = (int32_t)((ne[i] + 63) / 64);
+        if (mt > m_tiles) m_tiles = mt;
+    }
+    if (m_tiles <= 0) return false;
+    const int64_t n_tiles = (N + 63) / 64;
+    if (n_tiles * m_tiles > 0x7fffffffll) return false;
+
+    // blockIdx.z is the expert, blockIdx.x the (m tile, n tile) pair of the group's widest expert - so the grid
+    // covers every expert's tiles in one launch, and the extra blocks a thin expert leaves exit immediately.
+    dim3 block(128);
+    dim3 grid((uint32_t)(n_tiles * m_tiles), 1, (uint32_t) count);
+    gemm_wmma_grouped_4w<ElemT><<<grid, block, 0, static_cast<hipStream_t>(stream)>>>(
+        X, W, Y, rows, m_tiles, N, K, ldy, beta);
+    return true;
+}
+
+
+bool strata_wmma_grouped_f16(const uint16_t* X_base, const uint16_t* W_base, float* Y_base,
+                             const int32_t* off, const int32_t* ne, int count,
+                             int64_t N, int64_t K, int64_t ldy, float beta, void* stream) {
+    return strata_wmma_grouped_dispatch<_Float16>(X_base, W_base, Y_base, off, ne, count,
+                                                  N, K, ldy, beta, stream);
+}
+
+// ===========================================================================
+// The fused trellis expert GEMM (STRATA_PF_TQ_GEMM=1, opt-in): the grouped tile above, with the group's weights
+// decoded from each expert's packed trellis blob (ggml 144 TQ2_T / 145 TQK6 / 146 TQK7) into the tile's LDS panel
+// instead of materialized as fp16 first.  The dequantizer it replaces writes 9.83 MB of fp16 per Gyro-M expert and
+// the GEMMs read it back; here the packed row (1.31 MB an expert) is read instead, so an expert's fp16 weights never
+// reach memory.  The values come from tq_dequant.cuh's tq_block_16 - the same code dq_tq (the dequantizer) runs - so
+// the tile's inputs are the dequantizer's own, and the accumulation order is gemm_wmma_grouped_4w's.
+//
+// The panel is one 128-value trellis block of each of the tile's 64 output rows (64 x 128 fp16 = 16 KB), padded to
+// 136 halves a row so the 16 lanes' 32-byte B reads keep the 32-byte-row layout's bank pattern (272 B = 68 banks =
+// 4 banks a lane).  One buffer, two workgroups a CU: the decode of one block overlaps the other block's MMAs.
+//
+// GU: the gate/up product, whose rows are the ring's interleaved layout (row 2r = gate r, 2r + 1 = up r); else the
+// down product, whose row j is the blob's row j of the down matrix.
+// ===========================================================================
+// The group's packed-blob pointers, in the launch's argument block: a host array passed as a pointer is not
+// dereferenceable on the device.
+struct WmmaGroupBlobs {
+    const uint8_t* p[STRATA_WMMA_GROUP_MAX];
+};
+
+template <int TY, bool GU>
+__global__ void gemm_wmma_grouped_tq_4w(
+    WmmaGroupBlobs blobs, int64_t gate_off, int64_t up_off, int64_t down_off,
+    WmmaGroupRows rows, const uint16_t* __restrict__ X_base, float* __restrict__ Y_base,
+    int32_t m_tiles, int64_t N, int64_t K, int64_t ldy, int64_t row_bytes, float beta) {
+
+    using ElemT = _Float16;
+    using vec_t = typename WmmaTraits<ElemT>::vec_t;
+
+    const int l = (int) blockIdx.z;                 // the expert's place in the group
+    const int64_t T = (int64_t) rows.ne[l];
+    if (T <= 0) return;
+    const uint8_t* __restrict__ B = blobs.p[l];
+    const uint16_t* __restrict__ X = X_base + (int64_t) rows.off[l] * K;
+    float* __restrict__ Y = Y_base + (int64_t) rows.off[l] * ldy;
+
+    const int m_tile = (int) ((uint32_t) blockIdx.x % (uint32_t) m_tiles) * 64;
+    const int n_tile = (int) ((uint32_t) blockIdx.x / (uint32_t) m_tiles) * 64;
+    if (m_tile >= T || n_tile >= N) return;
+
+    const int tid = threadIdx.x;   // 0..127
+    const int wave_id = tid >> 5;  // 0..3
+    const int lane = tid & 31;     // 0..31
+    const int lane_lo = lane & 15; // 0..15
+    const int lane_hi = lane >> 4; // 0 or 1
+
+    v8fp32 c_acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8fp32 c_acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8fp32 c_acc2 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8fp32 c_acc3 = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    constexpr int PANEL = QK_TQ2_T;      // 128 K values: one trellis block of a row
+    constexpr int PSTRIDE = PANEL + 8;   // 136 halves: 272 B a row = 68 banks, 4 banks between the 16 B lanes
+    __shared__ ElemT b_lds[64][PSTRIDE];
+
+    // One half-warp decodes a row's block (16 lanes x 8 values); 8 half-warps, 8 passes for the 64 rows.
+    const int hw = tid >> 4;   // the half-warp, 0..7
+    const int hl = tid & 15;   // its lane
+    auto decode_panel = [&](int panel) {
+        const int64_t pair = panel >> 1;   // dq_tq reads block pairs; tq_block_16 takes the block itself
+        const int blk = panel & 1;
+        for (int pass = 0; pass < 8; ++pass) {
+            const int row = pass * 8 + hw;
+            const int j = n_tile + row;
+            ElemT* dst = &b_lds[row][0];
+            if (j < N) {
+                int64_t role_off = down_off;
+                int64_t src_row = j;
+                if constexpr (GU) {   // the ring's interleaved gate/up rows: 2r = gate, 2r + 1 = up
+                    role_off = (j & 1) ? up_off : gate_off;
+                    src_row = j >> 1;
+                }
+                strata::kernels::tq_block_16<TY, ElemT>(B + role_off + src_row * row_bytes, pair * 2 + blk, dst, hl);
+            } else {
+                for (int i = 0; i < PANEL; ++i) dst[i] = __ushort_as_half(0);
+            }
+        }
+    };
+
+    const int m_row = m_tile + wave_id * 16 + lane_lo;
+    const int panels = (int) (K / PANEL);
+    for (int p = 0; p < panels; ++p) {
+        decode_panel(p);
+        __syncthreads();
+        const int64_t xk = (int64_t) p * PANEL;
+        for (int kt = 0; kt < PANEL; kt += 16) {
+            vec_t a_frag;
+            if (m_row < T) {
+                __builtin_memcpy(&a_frag, X + (int64_t) m_row * K + xk + kt, sizeof(vec_t));
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) a_frag[i] = 0;
+            }
+            vec_t b_frag0, b_frag1, b_frag2, b_frag3;
+            __builtin_memcpy(&b_frag0, &b_lds[0 + lane_lo][kt], sizeof(vec_t));
+            __builtin_memcpy(&b_frag1, &b_lds[16 + lane_lo][kt], sizeof(vec_t));
+            __builtin_memcpy(&b_frag2, &b_lds[32 + lane_lo][kt], sizeof(vec_t));
+            __builtin_memcpy(&b_frag3, &b_lds[48 + lane_lo][kt], sizeof(vec_t));
+            c_acc0 = WmmaTraits<ElemT>::mma(a_frag, b_frag0, c_acc0);
+            c_acc1 = WmmaTraits<ElemT>::mma(a_frag, b_frag1, c_acc1);
+            c_acc2 = WmmaTraits<ElemT>::mma(a_frag, b_frag2, c_acc2);
+            c_acc3 = WmmaTraits<ElemT>::mma(a_frag, b_frag3, c_acc3);
+        }
+        __syncthreads();   // the next panel overwrites b_lds
+    }
+
+    const int m_tile_wave = m_tile + wave_id * 16;
+    auto store_acc = [&](const v8fp32& acc, int n_base) {
+        const int out_n = n_base + lane_lo;
+        if (out_n < N) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int out_m = m_tile_wave + 2 * i + lane_hi;
+                if (out_m < T) {
+                    float* dst = Y + (int64_t) out_m * ldy + out_n;
+                    if (beta == 0.0f) {
+                        *dst = acc[i];
+                    } else {
+                        *dst = beta * (*dst) + acc[i];
+                    }
+                }
+            }
+        }
+    };
+
+    store_acc(c_acc0, n_tile + 0);
+    store_acc(c_acc1, n_tile + 16);
+    store_acc(c_acc2, n_tile + 32);
+    store_acc(c_acc3, n_tile + 48);
+}
+
+template <bool GU>
+static inline bool strata_wmma_grouped_tq_dispatch(const uint8_t* const* blob, int type, int64_t gate_off,
+                                                   int64_t up_off, int64_t down_off, const uint16_t* X, float* Y,
+                                                   const int32_t* off, const int32_t* ne, int count,
+                                                   int64_t N, int64_t K, int64_t ldy, float beta, void* stream) {
+    if (!blob || !X || !Y || !off || !ne) return false;
+    if (count < 1 || count > STRATA_WMMA_GROUP_MAX) return false;
+    if (N <= 0 || K <= 0 || N % 64 != 0 || K % QK_TQ2_T != 0) return false;
+    if (!strata_wmma_gfx11_device()) return false;
+    if (beta != 0.0f && beta != 1.0f) return false;
+    if (ldy <= 0) ldy = N;
+    if (ldy < N) return false;
+    const int64_t row_bytes = (int64_t) strata::kernels::iq_row_bytes(type, K);   // the packed row of the matrix
+    if (row_bytes <= 0) return false;
+
+    WmmaGroupRows rows{};
+    int32_t m_tiles = 0;
+    for (int i = 0; i < count; ++i) {
+        if (off[i] < 0 || ne[i] < 0) return false;
+        rows.off[i] = off[i];
+        rows.ne[i] = ne[i];
+        const int32_t mt = (int32_t) ((ne[i] + 63) / 64);
+        if (mt > m_tiles) m_tiles = mt;
+    }
+    if (m_tiles <= 0) return false;
+    const int64_t n_tiles = N / 64;
+    if (n_tiles * m_tiles > 0x7fffffffll) return false;
+
+    WmmaGroupBlobs blobs{};
+    for (int i = 0; i < count; ++i) blobs.p[i] = blob[i];
+    dim3 block(128);
+    dim3 grid((uint32_t) (n_tiles * m_tiles), 1, (uint32_t) count);
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    switch (type) {
+        case 144: gemm_wmma_grouped_tq_4w<144, GU><<<grid, block, 0, s>>>(blobs, gate_off, up_off, down_off, rows, X, Y,
+                                                                         m_tiles, N, K, ldy, row_bytes, beta); break;
+        case 145: gemm_wmma_grouped_tq_4w<145, GU><<<grid, block, 0, s>>>(blobs, gate_off, up_off, down_off, rows, X, Y,
+                                                                         m_tiles, N, K, ldy, row_bytes, beta); break;
+        case 146: gemm_wmma_grouped_tq_4w<146, GU><<<grid, block, 0, s>>>(blobs, gate_off, up_off, down_off, rows, X, Y,
+                                                                         m_tiles, N, K, ldy, row_bytes, beta); break;
+        // the IQ formats: the same tile, panels decoded from the packed blocks by the shipped dequantizers
+        // (the kernel lives in iq_kernels.cu, the one TU that has the decoders)
+        case 18: case 20: case 22: case 23: case 42:
+            return strata::kernels::iq_wmma_grouped(blob, type, gate_off, up_off, down_off, X, Y, off, ne, count, N, K,
+                                                    ldy, beta, GU, stream);
+        default: return false;
+    }
+    return hipGetLastError() == hipSuccess;
+}
+
+bool strata_wmma_tq_supported(int type, int64_t n_ff, int64_t n_embd, bool down) {
+    if (n_ff <= 0 || n_embd <= 0) return false;
+    if (type == 144 || type == 145 || type == 146) {
+        // the K widths of both products are whole panels; N (2 x n_ff, n_embd) follows from those
+        if (n_ff % QK_TQ2_T != 0 || n_embd % QK_TQ2_T != 0) return false;
+        return strata_wmma_gfx11_device();
+    }
+    // IQ2_S / IQ3_XXS / IQ4_XS take a 256-value superblock a panel; IQ4_NL / Q2_0 a 128-value one (their blocks
+    // are 32 and 64 values).  The role fixes which side is K: gate/up reads n_embd, down reads n_ff.
+    const int panel = (type == 20 || type == 42) ? 128 : (type == 18 || type == 22 || type == 23) ? 256 : 0;
+    if (panel == 0) return false;
+    const int64_t K = down ? n_ff : n_embd;
+    const int64_t N = down ? n_embd : 2 * n_ff;
+    if (K % panel != 0 || N % 64 != 0) return false;
+    return strata_wmma_gfx11_device();
+}
+
+bool strata_wmma_grouped_tq_gu(const uint8_t* const* blob, int type, int64_t gate_off, int64_t up_off,
+                               const uint16_t* X_base, float* Y_base, const int32_t* off, const int32_t* ne,
+                               int count, int64_t n_ff, int64_t n_embd, int64_t ldy, float beta, void* stream) {
+    return strata_wmma_grouped_tq_dispatch<true>(blob, type, gate_off, up_off, 0, X_base, Y_base, off, ne, count,
+                                                 2 * n_ff, n_embd, ldy, beta, stream);
+}
+
+bool strata_wmma_grouped_tq_down(const uint8_t* const* blob, int type, int64_t down_off,
+                                 const uint16_t* X_base, float* Y_base, const int32_t* off, const int32_t* ne,
+                                 int count, int64_t n_ff, int64_t n_embd, int64_t ldy, float beta, void* stream) {
+    return strata_wmma_grouped_tq_dispatch<false>(blob, type, 0, 0, down_off, X_base, Y_base, off, ne, count,
+                                                  n_embd, n_ff, ldy, beta, stream);
+}
+
 
 // ===========================================================================
 // S23 (opt-in STRATA_PF_GEMM=1): the prompt projections' FP16 GEMM on gfx11 (gfx1151: 30-33 TFLOPS on the 16K-row
@@ -790,5 +1180,18 @@ bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
     (void) X; (void) W; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta; (void) stream;
     return false;
 #endif
+}
+bool strata_wmma_grouped_f16(const uint16_t*, const uint16_t*, float*, const int32_t*, const int32_t*, int,
+                             int64_t, int64_t, int64_t, float, void*) {
+    return false;
+}
+bool strata_wmma_tq_supported(int, int64_t, int64_t, bool) { return false; }
+bool strata_wmma_grouped_tq_gu(const uint8_t* const*, int, int64_t, int64_t, const uint16_t*, float*,
+                               const int32_t*, const int32_t*, int, int64_t, int64_t, int64_t, float, void*) {
+    return false;
+}
+bool strata_wmma_grouped_tq_down(const uint8_t* const*, int, int64_t, const uint16_t*, float*,
+                                 const int32_t*, const int32_t*, int, int64_t, int64_t, int64_t, float, void*) {
+    return false;
 }
 #endif

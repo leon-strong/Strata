@@ -43,31 +43,42 @@ bool check(Case c) {
     if (c.mode == 3) active = 0;
     if (c.mode == 4) active = stride + 1;
     float* ds = nullptr;
-    int32_t *dt = nullptr, *da = nullptr, *db = nullptr;
+    int32_t *dt = nullptr, *da = nullptr, *db = nullptr, *dc = nullptr;
     ck(cudaMalloc(&ds, scores.size() * sizeof(float)));
     ck(cudaMalloc(&dt, steps.size() * sizeof(int32_t)));
     ck(cudaMalloc(&da, (size_t)(c.queries * cap) * sizeof(int32_t)));
     ck(cudaMalloc(&db, (size_t)(c.queries * cap) * sizeof(int32_t)));
+    ck(cudaMalloc(&dc, (size_t)(c.queries * cap) * sizeof(int32_t)));
     ck(cudaMemcpy(ds, scores.data(), scores.size() * sizeof(float), cudaMemcpyHostToDevice));
     ck(cudaMemcpy(dt, steps.data(), steps.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
     // No bound: the exact capacity-based dispatch used by captured decode.
     k::qsa_block_topk(ds, dt, c.queries, stride, cap, s, da, nullptr);
     k::qsa_block_topk(ds, dt, c.queries, stride, cap, s, db, nullptr, active);
+    // The uncounted dispatch itself, against the reference selection - on HIP it now runs the register kernel for
+    // the whole 262k capacity, so comparing it with the counted call alone would be register-vs-register.
+    k::qsa_block_topk_ref(ds, dt, c.queries, stride, cap, s, dc, nullptr);
     ck(cudaDeviceSynchronize());
-    std::vector<int32_t> a((size_t)(c.queries * cap)), b(a.size());
+    std::vector<int32_t> a((size_t)(c.queries * cap)), b(a.size()), rf(a.size());
     ck(cudaMemcpy(a.data(), da, a.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
     ck(cudaMemcpy(b.data(), db, b.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    ck(cudaMemcpy(rf.data(), dc, rf.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
     bool ok = true;
     for (int64_t i = 0; i < c.queries; ++i) {
         const int64_t w = steps[(size_t)(i * k::kStepCount + k::kStepWidth)];
         if (!std::equal(a.begin() + i * cap, a.begin() + i * cap + w, b.begin() + i * cap)) {
-            std::fprintf(stderr, "FAIL ctx=%lld queries=%lld mode=%d row=%lld\n",
+            std::fprintf(stderr, "FAIL (active dispatch) ctx=%lld queries=%lld mode=%d row=%lld\n",
+                         (long long)c.ctx, (long long)c.queries, c.mode, (long long)i);
+            ok = false;
+            break;
+        }
+        if (!std::equal(a.begin() + i * cap, a.begin() + i * cap + w, rf.begin() + i * cap)) {
+            std::fprintf(stderr, "FAIL (vs reference) ctx=%lld queries=%lld mode=%d row=%lld\n",
                          (long long)c.ctx, (long long)c.queries, c.mode, (long long)i);
             ok = false;
             break;
         }
     }
-    ck(cudaFree(ds)); ck(cudaFree(dt)); ck(cudaFree(da)); ck(cudaFree(db));
+    ck(cudaFree(ds)); ck(cudaFree(dt)); ck(cudaFree(da)); ck(cudaFree(db)); ck(cudaFree(dc));
     return ok;
 }
 }

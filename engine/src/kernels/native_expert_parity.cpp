@@ -35,6 +35,8 @@
 #include <sstream>
 
 #include "ggml.h"
+#include "ggml-common-tq.h"     // the trellis block structs and the codebook (144-146; every ggml has them here)
+#include "tq_states.hpp"         // the trellis state extraction (src/kernels/cpu; the format's own definition)
 
 #include <cuda_runtime.h>
 
@@ -60,6 +62,40 @@ static double rel(const std::vector<float>& a, const std::vector<float>& b) {
 
 namespace {
 constexpr int NT = 3, E = 7;
+
+// The trellis types (144-146) are Strata's own: an upstream ggml has no traits for them at all, so its
+// `to_float` cannot be the float reference (and asking it is an out-of-range table read).  This is the same
+// dequantization the fork's to_float performs, written out from the format definition (ggml-common-tq.h):
+// 128 weights per block = fp16 d + 32 steps of K bits; state -> two codebook points, times d.
+bool tq_type(int t) { return t == 144 || t == 145 || t == 146; }
+
+void tq_to_float(int type, const uint8_t* src, float* out, int64_t n) {
+    const int kb = type == 144 ? 8 : type == 145 ? 6 : 7;
+    const size_t bsz = (size_t) (2 + 4 * kb);
+    for (int64_t ib = 0; ib < n / 128; ++ib) {
+        const uint8_t* b = src + (size_t) ib * bsz;
+        uint16_t dh;
+        std::memcpy(&dh, b, 2);
+        const float d = ggml_fp16_to_fp32(dh);
+        uint32_t st[32];
+        if (kb == 8) cpu::tq_detail::tq_states<8>(b + 2, st);
+        else if (kb == 6) cpu::tq_detail::tq_states<6>(b + 2, st);
+        else cpu::tq_detail::tq_states<7>(b + 2, st);
+        for (int t = 0; t < 32; ++t) {
+            const uint32_t x = st[t] * 0x9e3779b1u;
+            const uint32_t p0 = x >> 21, p1 = (x >> 10) & 2047u;
+            out[4 * t + 0] = d * ggml_fp16_to_fp32(tq_lut_f16[2 * p0 + 0]);
+            out[4 * t + 1] = d * ggml_fp16_to_fp32(tq_lut_f16[2 * p0 + 1]);
+            out[4 * t + 2] = d * ggml_fp16_to_fp32(tq_lut_f16[2 * p1 + 0]);
+            out[4 * t + 3] = d * ggml_fp16_to_fp32(tq_lut_f16[2 * p1 + 1]);
+        }
+        out += 128;
+    }
+}
+
+const char* type_name_of(int t) {
+    return t == 144 ? "tq2_t" : t == 145 ? "tqk6" : t == 146 ? "tqk7" : ggml_type_name((ggml_type) t);
+}
 int64_t H = 2560, FF = 640;   // Q4KQ_PARITY_EMBD / Q4KQ_PARITY_FF override them in main (Q4-KQ: expert widths 512 and 1024)
 
 // The three ways and the dequantizers for one expert blob; returns the number of failed checks.
@@ -67,14 +103,23 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                cudaStream_t s) {
     int failures = 0;
     // (a) the float reference
-    const auto* tg = ggml_get_type_traits((ggml_type) f.gu_type);
-    const auto* td = ggml_get_type_traits((ggml_type) f.d_type);
+    const bool tq_g = tq_type(f.gu_type), tq_d = tq_type(f.d_type);
+    const auto* tg = tq_g ? nullptr : ggml_get_type_traits((ggml_type) f.gu_type);
+    const auto* td = tq_d ? nullptr : ggml_get_type_traits((ggml_type) f.d_type);
     std::vector<float> G((size_t) FF * H), U((size_t) FF * H), D((size_t) H * FF);
     for (int64_t r = 0; r < FF; ++r) {
-        tg->to_float(blob.data() + r * f.gu_row, G.data() + r * H, H);
-        tg->to_float(blob.data() + f.up_off + r * f.gu_row, U.data() + r * H, H);
+        if (tq_g) {
+            tq_to_float(f.gu_type, blob.data() + r * f.gu_row, G.data() + r * H, H);
+            tq_to_float(f.gu_type, blob.data() + f.up_off + r * f.gu_row, U.data() + r * H, H);
+        } else {
+            tg->to_float(blob.data() + r * f.gu_row, G.data() + r * H, H);
+            tg->to_float(blob.data() + f.up_off + r * f.gu_row, U.data() + r * H, H);
+        }
     }
-    for (int64_t r = 0; r < H; ++r) td->to_float(blob.data() + f.down_off + r * f.d_row, D.data() + r * FF, FF);
+    for (int64_t r = 0; r < H; ++r) {
+        if (tq_d) tq_to_float(f.d_type, blob.data() + f.down_off + r * f.d_row, D.data() + r * FF, FF);
+        else td->to_float(blob.data() + f.down_off + r * f.d_row, D.data() + r * FF, FF);
+    }
     const std::vector<float> G_raw(G), U_raw(U), D_raw(D);
     if (f.tail_off) {   // the blob's scales, as the engine applies them (gate and up as read, down on its output)
         float tail[4];
@@ -235,19 +280,30 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             float* gp[NT];
             for (int k = 0; k < NT; ++k) { rp[k] = ref.data() + (size_t) k * rows; gp[k] = got.data() + (size_t) k * rows; }
             cpu::tq_rows(cpu::TqIsa::scalar, type, w, rb, n, acts, NT, rp, 0, rows);
-            const auto* tc = ggml_get_type_traits_cpu((ggml_type) type);
-            double num = 0, den = 0;
-            for (int k = 0; k < NT; ++k)
-                for (int r = 0; r < rows; ++r) {
-                    float v = 0;
-                    tc->vec_dot(n, &v, 0, w + (size_t) r * rb, 0, acts[k], 0, 1);
-                    num += std::pow((double) v - ref[(size_t) k * rows + r], 2);
-                    den += (double) v * v;
-                }
-            const double rg = std::sqrt(num / (den + 1e-30));
-            std::printf("          %s %s rows: scalar kernel vs ggml vec_dot rel %.2e", ggml_type_name((ggml_type) type),
-                        role == 0 ? "gate" : "down", rg);
-            if (rg > 1e-5) ++failures;
+            // ggml-cpu's vec_dot for the type exists only on a ggml that has the trellis types (the fork): on an
+            // upstream ggml Strata's kernels are the only implementation, so the scalar/ISA equality below is
+            // the gate and this reference is reported as absent.
+            const bool has_vec_dot = (int) type < (int) GGML_TYPE_COUNT &&
+                                     ggml_get_type_traits_cpu((ggml_type) type) != nullptr &&
+                                     ggml_get_type_traits_cpu((ggml_type) type)->vec_dot != nullptr;
+            if (has_vec_dot) {
+                const auto* tc = ggml_get_type_traits_cpu((ggml_type) type);
+                double num = 0, den = 0;
+                for (int k = 0; k < NT; ++k)
+                    for (int r = 0; r < rows; ++r) {
+                        float v = 0;
+                        tc->vec_dot(n, &v, 0, w + (size_t) r * rb, 0, acts[k], 0, 1);
+                        num += std::pow((double) v - ref[(size_t) k * rows + r], 2);
+                        den += (double) v * v;
+                    }
+                const double rg = std::sqrt(num / (den + 1e-30));
+                std::printf("          %s %s rows: scalar kernel vs ggml vec_dot rel %.2e", type_name_of(type),
+                            role == 0 ? "gate" : "down", rg);
+                if (rg > 1e-5) ++failures;
+            } else {
+                std::printf("          %s %s rows: scalar kernel (no ggml vec_dot on this build)", type_name_of(type),
+                            role == 0 ? "gate" : "down");
+            }
             for (cpu::TqIsa isa : {cpu::TqIsa::avx2, cpu::TqIsa::avx512}) {
                 if (!cpu::tq_isa_ok(isa)) continue;
                 cpu::tq_rows(isa, type, w, rb, n, acts, NT, gp, 0, rows);
@@ -510,8 +566,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
     const double gpu_limit = f.d_type == 6 ? 1.8e-2 : 3e-2;
     const bool ok = ec < 3e-2 && eg < gpu_limit && std::isfinite(ec) && std::isfinite(eg);
     std::printf("%-9s %-8s/%-7s blob %8zu  cpu rel %.2e  gpu rel %.2e  cpu-gpu %.2e  %s\n", label.c_str(),
-                ggml_type_name((ggml_type) f.gu_type), ggml_type_name((ggml_type) f.d_type), f.bytes, ec, eg, ecg,
-                ok ? "ok" : "FAIL");
+                type_name_of(f.gu_type), type_name_of(f.d_type), f.bytes, ec, eg, ecg, ok ? "ok" : "FAIL");
     return failures + (ok ? 0 : 1);
 }
 
@@ -848,7 +903,15 @@ int check_load(const char* pack, const char* gguf) {
     int failures = 0;
     std::string err;
     auto fail = [&](const std::string& m) { std::printf("  FAIL %s\n", m.c_str()); ++failures; };
-    if (!cpu::expert_layout_load(pack, 48, 512, err)) { fail("expert_layout_load: " + err); return failures; }
+    // The pack's expert table is the model's trunk: read the shape from the GGUF, not from the served model's
+    // numbers (qwen4exp files now differ: Qwen4-35B-A3B is a 40-block trunk, Flash-Next 48).
+    strata::GgufModel meta(strata::gguf_split_paths(gguf));
+    strata::core::ModelGeometry geo;
+    if (const std::string gerr = strata::read_geometry(meta.meta(), geo); !gerr.empty()) {
+        fail("read_geometry: " + gerr);
+        return failures;
+    }
+    if (!cpu::expert_layout_load(pack, geo.n_layers, geo.n_expert, err)) { fail("expert_layout_load: " + err); return failures; }
     const auto& lay = cpu::expert_layout();
     const auto& hs = cpu::hadamard_spec();
     int folded = 0;
@@ -860,8 +923,8 @@ int check_load(const char* pack, const char* gguf) {
                  std::to_string(f.d_type));
     }
     std::printf("  experts: native_experts.txt v%d, %zu layers (%s/%s ...), %.2f GiB; hadamard block %d, %d layers folded\n",
-                lay.version, lay.fmt.size(), ggml_type_name((ggml_type) lay.fmt[0].gu_type),
-                ggml_type_name((ggml_type) lay.fmt[0].d_type), lay.total / 1073741824.0, hs.block, folded);
+                lay.version, lay.fmt.size(), type_name_of(lay.fmt[0].gu_type),
+                type_name_of(lay.fmt[0].d_type), lay.total / 1073741824.0, hs.block, folded);
     if (!strata::core::check_experts_gguf(gguf, lay, err)) fail("check_experts_gguf: " + err);
     else std::printf("  check_experts_gguf: ok\n");
     const std::vector<std::string> shards = strata::gguf_split_paths(gguf);

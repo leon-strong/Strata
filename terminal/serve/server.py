@@ -71,6 +71,7 @@ from serve.server_parts.anthropic_api import (  # noqa: F401  (moved unchanged, 
     anthropic_collect,
 )
 from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file split)
+    ADVERTISED_SLACK,
     ANSWER_RESERVE_MIN,
     INKLING_ROOM_MIN_CAP,
     NO_ANSWER_LENGTH,
@@ -118,6 +119,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     V1_V1_ALIASES,
     VISION_START,
     _timeout_env,
+    advertised_context,
     engine_frozen,
     fit_floor,
     focused_recovery_prompt,
@@ -1579,7 +1581,9 @@ class StrataEngine:
             # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
             keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
         mp = sampling.get("min_p")
-        if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
+        # a bool is not a number here: top_k and penalty_last_n guard it the same way (a JSON `true` must
+        # not silently mean min_p 1.0, i.e. near-greedy sampling)
+        if isinstance(mp, (int, float)) and not isinstance(mp, bool) and 0.0 < float(mp) <= 1.0:
             keys += f" min_p={float(mp)!r}"
         rp = sampling.get("repetition_penalty")
         rp_on = isinstance(rp, (int, float)) and float(rp) != 1.0
@@ -4568,8 +4572,9 @@ INKLING_ANSWER_OPENER = "<|message_model|><|content_text|>"     # what opens the
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
-                 fit_max_tokens: bool = True):
+                 fit_max_tokens: bool = True, lib_dirs=None):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        self.lib_dirs = list(lib_dirs or [])           # the config's lib_dirs: the HIP telemetry looks there (AMD)
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
@@ -5025,7 +5030,9 @@ class Service:
         """The context the endpoints report (/v1/status, /v1/models, /props, /health, /slots, /metrics): the engine's,
         or the last one it reported while it restarts (max_context is 0 until READY, and a client that sizes its
         prompt from it would send nothing, #351).  Reporting only: requests are checked in prepare()."""
-        return int(getattr(self.engine, "max_context", 0) or getattr(self.engine, "known_ctx", 0) or 0)
+        # ADVERTISED_SLACK: what the endpoints advertise is the context minus the margin a client's own tokenizer
+        # can undershoot by; the engine's real limit is unchanged (see advertised_context).
+        return advertised_context(int(getattr(self.engine, "max_context", 0) or getattr(self.engine, "known_ctx", 0) or 0))
 
     def output_cap(self) -> int:
         """#6402: the most tokens one answer may run to, for a client that sizes a request from /v1/models.  That is
@@ -5239,7 +5246,9 @@ class Service:
         telemetry.free_vram_mib; None when it can't be read (then nothing is refused)."""
         try:
             from serve.telemetry import free_vram_mib
-            return free_vram_mib(int(getattr(self, "gpu_index", 0) or 0), amd=getattr(self, "backend", None) == "hip")
+            return free_vram_mib(int(getattr(self, "gpu_index", 0) or 0),
+                                 amd=getattr(self, "backend", None) == "hip",
+                                 lib_dirs=getattr(self, "lib_dirs", None))
         except Exception:
             return None
 
@@ -5649,7 +5658,8 @@ class Service:
                                                     "prefill_tok_s_mean": self._prefill_tok_s_mean()},
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
-                                       amd=getattr(self, "backend", None) == "hip")
+                                       amd=getattr(self, "backend", None) == "hip",
+                                       lib_dirs=getattr(self, "lib_dirs", None))
             if getattr(self, "engine", None) is not None and hasattr(self.engine, "gpu_busy"):
                 # #1317 / #6473: the quick frozen-engine check does not end an engine whose GPU is busy (a long prompt
                 # chunk on a slow card, or one active stage of a multi-GPU split, keeps a GPU at work while the host sleeps)
@@ -10213,7 +10223,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
-                  fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
+                  fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False),
+                  lib_dirs=cfg.get("lib_dirs"))
     svc.launch_attestation = launch_attestation
     if cfg.get("arch") == "hy4-flash" and "--vision-shard" in cfg.get("args", []) and a.engine == "strata":
         svc.vision = Hy4FlashPictures(tmp_dir=Path(cfg["log"]).parent / "hy4-flash-pictures" if cfg.get("log") else None)

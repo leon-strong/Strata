@@ -12,6 +12,17 @@
 //
 // Random bytes are valid codes for every format here (every grid index is in range); only the fp16 block scales are
 // set, small enough that the SwiGLU outputs keep a finite fp16 q8_1 scale.
+//
+// Type 144 (TQ2_T) is in both lists for the same reason the other formats are: tq2t_hyb masks its hash to 11 bits,
+// so every byte pattern is a valid TQ2_T code and random rows can stand in for a quantizer.  There is no TQ2_T
+// encoder to do better with (ggml's from_float is null for 144), so the real-weight gate is the manual command
+// documented in native_expert_parity.cpp's header:
+//
+//     build/native_expert_parity <path to the Gyro-M GGUF>
+//
+// baseline cpu rel 1.12e-02 / gpu rel 1.14e-02 / cpu-gpu 8.84e-08; it prints the bitwise "gpu decode-once vs
+// per-entry kernels" comparison, which is what gates the decode-once kernels on real weights, alongside this
+// synthetic test.
 #include "strata/kernels/iq_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -64,10 +75,11 @@ const char* name_of(int t) {
         case 7: return "Q5_1";
         case 8: return "Q8_0";
         case 6: return "Q5_0";
+        case 144: return "TQ2_T";
         default: return "?";
     }
 }
-int block_values(int t) { return t == 20 || t == 7 || t == 8 || t == 6 || t == 2 || t == 3 ? 32 : t == 42 ? 64 : 256; }   // (6 = Q5_0: 32-value blocks, each needs its own finite scale)
+int block_values(int t) { return t == 20 || t == 7 || t == 8 || t == 6 || t == 2 || t == 3 ? 32 : t == 42 ? 64 : t == 144 ? 128 : 256; }   // (6 = Q5_0: 32-value blocks, each needs its own finite scale)
 
 // `rows` rows of `n` values of format t: random bytes, then a finite fp16 scale in every block
 std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& rng) {
@@ -403,8 +415,8 @@ int main(int argc, char** argv) {
 #ifdef STRATA_Q6K_EXPERTS
                    14,
 #endif
-                   8})        // STRATA_GU_FMTS
-        for (int dt : {20, 23, 42, 7, 8, 6, 12}) check(gu, dt, 512, 256, s, rng);   // STRATA_D_FMTS (6 = Q5_0: UD-IQ4_XS / Q3_K_XL, 12 = Q4_K: heretic); IQ4_XS: n_ff % 256
+                   8, 144})        // STRATA_GU_FMTS
+        for (int dt : {20, 23, 42, 7, 8, 6, 12, 144}) check(gu, dt, 512, 256, s, rng);   // STRATA_D_FMTS (6 = Q5_0: UD-IQ4_XS / Q3_K_XL, 12 = Q4_K: heretic, 144 = trellis); IQ4_XS: n_ff % 256
     check(42, 42, 2560, 640, s, rng);
     check(21, 20, 2560, 640, s, rng);                                   // a model's shapes
     // round 0214: every expert type pair of the new Unsloth Qwen3.8-Flash-Next sets at the model's 2560 x 640

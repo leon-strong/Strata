@@ -24,8 +24,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
 from serve.server import (ANSWER_RESERVE_MIN, CTX_SLACK, ByteTokenizer, EngineDied, EngineNonFinite, GpuBusy, MockEngine,  # noqa: E402
                           PP_DONE_TAIL, Service,
-                          StrataEngine, Vision, api_key_of, engine_args, key_matches, layer_split_value, prompt_progress,
-                          prompt_tokens_seen,
+                          StrataEngine, Vision, advertised_context, api_key_of, engine_args, key_matches,
+                          layer_split_value, prompt_progress, prompt_tokens_seen,
                           request_stats, request_timings, serve, start_failure_hint)
 from types import SimpleNamespace  # noqa: E402
 
@@ -1777,6 +1777,13 @@ class SamplingKeys(unittest.TestCase):
         self.assertIn("top_k=64", self.keys(temperature=0.7, top_k=100))
         for bad in (-1, True, 2.5, "20"):
             self.assertFalse([k for k in self.keys(temperature=0.7, top_k=bad) if k.startswith("top_k=")], bad)
+
+    def test_min_p(self):
+        # the served default's tail cut (the launcher's think profile carries min_p 0.05); the engine's
+        # sampler chain applies it after top_p (`penalties -> top_k -> top_p -> min_p -> temperature`)
+        self.assertIn("min_p=0.05", self.keys(temperature=1.0, top_p=0.95, top_k=20, min_p=0.05))
+        for bad in (0, 0.0, -0.1, 1.5, True, "0.05"):
+            self.assertFalse([k for k in self.keys(temperature=1.0, min_p=bad) if k.startswith("min_p=")], bad)
 
     def test_tune_keys(self):
         k = self.keys(temperature=0, strata_tune={"pcie_frac": 0.2, "spec_min_p": 0.7})
@@ -4030,7 +4037,7 @@ class WebApp(unittest.TestCase):
         m = json.loads(body)
         for key in ("engine", "live", "requests", "hardware", "hardware_static", "history"):
             self.assertIn(key, m)
-        self.assertEqual(m["engine"]["max_context"], CTX)
+        self.assertEqual(m["engine"]["max_context"], advertised_context(CTX))
         self.assertEqual(m["live"]["state"], "idle")
         self.assertEqual(m["requests"][0]["output_tokens"], 5)
 
@@ -4051,14 +4058,14 @@ class WebApp(unittest.TestCase):
                     model = models[0]
                     self.assertEqual(model["id"], svc.model)
                     self.assertEqual(model["status"]["value"], "loaded")
-                    self.assertEqual(model["meta"]["n_ctx"], 262144)
-                    self.assertEqual((model["max_model_len"], model["context_length"], model["max_context_length"]), (262144, 262144, 262144))
+                    self.assertEqual(model["meta"]["n_ctx"], advertised_context(262144))
+                    self.assertEqual((model["max_model_len"], model["context_length"], model["max_context_length"]), (advertised_context(262144),) * 3)
                     self.assertEqual(model["architecture"]["input_modalities"],
                                      ["text", "image"] if vision else ["text"])
                 code, _, body = self.get("/props?model=" + svc.model + "&autoload=false")
                 self.assertEqual(code, 200)
                 props = json.loads(body)
-                self.assertEqual(props["default_generation_settings"]["n_ctx"], 262144)
+                self.assertEqual(props["default_generation_settings"]["n_ctx"], advertised_context(262144))
                 self.assertEqual(props["default_generation_settings"]["params"],
                                  {"temperature": 0.7, "repeat_penalty": 1.1, "n_predict": 4096})
                 self.assertEqual(props["chat_template"], (ROOT / "serve/chat_template.jinja").read_text(encoding="utf-8"))
@@ -4140,7 +4147,7 @@ class WebApp(unittest.TestCase):
             self.svc.status["prompt_tokens"] = 1234
         try:
             slot = json.loads(self.get("/slots")[2])[0]
-            self.assertEqual((slot["n_ctx"], slot["n_prompt_tokens"]), (CTX, 1234))
+            self.assertEqual((slot["n_ctx"], slot["n_prompt_tokens"]), (advertised_context(CTX), 1234))
         finally:
             with self.svc.status_lock:
                 self.svc.status.pop("prompt_tokens", None)
@@ -4155,8 +4162,8 @@ class WebApp(unittest.TestCase):
             slots = json.loads(self.get("/slots")[2])
         finally:
             del engine.batch, engine.slots_view
-        self.assertEqual(slots, [{"id": 0, "n_ctx": CTX, "is_processing": True, "n_prompt_tokens": 500},
-                                 {"id": 1, "n_ctx": CTX, "is_processing": False, "n_prompt_tokens": 77}])
+        self.assertEqual(slots, [{"id": 0, "n_ctx": advertised_context(CTX), "is_processing": True, "n_prompt_tokens": 500},
+                                 {"id": 1, "n_ctx": advertised_context(CTX), "is_processing": False, "n_prompt_tokens": 77}])
 
     def test_the_endpoints_keep_the_context_while_the_engine_restarts(self):
         """#351: max_context is 0 until READY; the endpoints report the last known one."""
@@ -4164,9 +4171,9 @@ class WebApp(unittest.TestCase):
         had = engine.max_context
         engine.max_context, engine.known_ctx = 0, CTX
         try:
-            self.assertEqual(json.loads(self.get("/props")[2])["default_generation_settings"]["n_ctx"], CTX)
-            self.assertEqual(json.loads(self.get("/health")[2])["max_context"], CTX)
-            self.assertEqual(json.loads(self.get("/v1/status")[2])["cache_max_tokens"], CTX)
+            self.assertEqual(json.loads(self.get("/props")[2])["default_generation_settings"]["n_ctx"], advertised_context(CTX))
+            self.assertEqual(json.loads(self.get("/health")[2])["max_context"], advertised_context(CTX))
+            self.assertEqual(json.loads(self.get("/v1/status")[2])["cache_max_tokens"], advertised_context(CTX))
         finally:
             engine.max_context = had
             del engine.known_ctx
@@ -4207,7 +4214,7 @@ class WebApp(unittest.TestCase):
                     self.svc.status["busy"] = busy
                 code, _, body = self.get("/slots")
                 self.assertEqual(code, 200)
-                self.assertEqual(json.loads(body), [{"id": 0, "n_ctx": CTX, "is_processing": busy,
+                self.assertEqual(json.loads(body), [{"id": 0, "n_ctx": advertised_context(CTX), "is_processing": busy,
                                                      "n_prompt_tokens": 0}])
         finally:
             with self.svc.status_lock:
@@ -4381,7 +4388,7 @@ class UsageAndStatus(unittest.TestCase):
         self.assertEqual(status, 200)
         s = json.loads(raw)
         self.assertEqual(s["model"], self.svc.model)
-        self.assertEqual(s["context"]["max_positions"], CTX)
+        self.assertEqual(s["context"]["max_positions"], advertised_context(CTX))
         self.assertEqual(s["concurrency"]["serving"], 1)
         self.assertFalse(s["vision"]["available"])
         self.assertEqual(s["activity"]["in_flight"], 0)
@@ -6112,7 +6119,7 @@ class MacTelemetry(unittest.TestCase):
         from serve import telemetry
         t = telemetry.Telemetry(extra=lambda: {"tok_s": 1.0})
         try:
-            with mock.patch.object(telemetry, "gpu_reader", lambda index=0, amd=False: self._reader()):
+            with mock.patch.object(telemetry, "gpu_reader", lambda index=0, amd=False, lib_dirs=None: self._reader()):
                 t2 = telemetry.Telemetry(extra=lambda: {"tok_s": 1.0})
                 try:
                     self.assertEqual(t2.static["gpu_name"], "Apple M1 Max")
@@ -6153,6 +6160,21 @@ class TelemetryNoDisks(unittest.TestCase):
                 self.assertIsNone(t.sample()["disk_write_mb"])
             finally:
                 t.close()
+
+
+class WinGpuLoadRows(unittest.TestCase):
+    """WSL's GPU load is one typeperf row a second, 3D+Compute columns summed.  PDH writes -1 ("no data") for every
+    engine instance that has gone away, and a typeperf up for an hour carries ~41 of them per row: summed as values
+    they drove the Monitor's tile to -33 % while the row's real total was +3.4 % (2026-10-12)."""
+
+    def test_dead_instances_do_not_subtract(self):
+        from serve.telemetry import _WinGpuLoad
+        idx = [1, 2, 3, 4]
+        row = ['"10/12/2026 12:27:40.776', '3.251579', '-1', '-1', '0.144089"']     # split on ",": quotes stay on the ends
+        self.assertEqual(_WinGpuLoad._total(row, idx), 3.395668)                     # the sentinels count as nothing
+        self.assertEqual(_WinGpuLoad._total(row, idx + [9]), 3.395668)               # a short row: missing fields skipped
+        self.assertIsNone(_WinGpuLoad._total(row, [0]))                              # a timestamp is not a reading
+        self.assertIsNone(_WinGpuLoad._total(['"Exiting, please wait..."'], idx))    # nothing parsed: no reading, not 0 %
 
 
 class SilentEngine(unittest.TestCase):
@@ -7965,20 +7987,21 @@ class OpenAIModelOutputLimit(unittest.TestCase):
         # the server never lets one answer run past ctx - CTX_SLACK (the same margin prepare() enforces), and a
         # request with no max_tokens gets that whole room, so it is the largest answer this model can produce
         m = self.get("/v1/models")["data"][0]
-        self.assertEqual(m["limit"]["context"], CTX)
-        self.assertEqual(m["limit"]["output"], CTX - CTX_SLACK)
-        self.assertEqual(m["meta"]["llamaswap"]["max_output_tokens"], CTX - CTX_SLACK)
-        self.assertEqual(m["meta"]["n_ctx"], CTX)                       # the existing key stays
+        self.assertEqual(m["limit"]["context"], advertised_context(CTX))
+        self.assertEqual(m["limit"]["output"], advertised_context(CTX) - CTX_SLACK)
+        self.assertEqual(m["meta"]["llamaswap"]["max_output_tokens"], advertised_context(CTX) - CTX_SLACK)
+        self.assertEqual(m["meta"]["n_ctx"], advertised_context(CTX))                       # the existing key stays
 
     def test_aliases_report_the_same_limit(self):
         data = self.get("/v1/models")["data"]
-        self.assertEqual([m["limit"] for m in data], [{"context": CTX, "output": CTX - CTX_SLACK}] * 2)
-        self.assertEqual([m["meta"]["llamaswap"]["max_output_tokens"] for m in data], [CTX - CTX_SLACK] * 2)
+        ctx, cap = advertised_context(CTX), advertised_context(CTX) - CTX_SLACK
+        self.assertEqual([m["limit"] for m in data], [{"context": ctx, "output": cap}] * 2)
+        self.assertEqual([m["meta"]["llamaswap"]["max_output_tokens"] for m in data], [cap] * 2)
 
     def test_model_retrieve_carries_it_too(self):
         for path in ("/v1/models/qwen", "/models/qwen"):
             m = self.get(path)
-            self.assertEqual(m["limit"]["output"], CTX - CTX_SLACK)
+            self.assertEqual(m["limit"]["output"], advertised_context(CTX) - CTX_SLACK)
 
     def test_chat_settings_max_tokens_lowers_it(self):
         # POST /settings {"max_tokens": 512} caps every request that sends none (see the /v1/messages path), so the
@@ -7986,12 +8009,12 @@ class OpenAIModelOutputLimit(unittest.TestCase):
         self.svc.shared = {"max_tokens": 512}
         self.assertEqual(self.get("/v1/models")["data"][0]["limit"]["output"], 512)
         self.svc.shared = {"max_tokens": 100000}
-        self.assertEqual(self.get("/v1/models")["data"][0]["limit"]["output"], CTX - CTX_SLACK)
+        self.assertEqual(self.get("/v1/models")["data"][0]["limit"]["output"], advertised_context(CTX) - CTX_SLACK)
 
     def test_it_follows_the_engine_context(self):
         self.svc.engine.max_context = 8192
         try:
             m = self.get("/v1/models")["data"][0]
-            self.assertEqual((m["limit"]["context"], m["limit"]["output"]), (8192, 8192 - CTX_SLACK))
+            self.assertEqual((m["limit"]["context"], m["limit"]["output"]), (advertised_context(8192), advertised_context(8192) - CTX_SLACK))
         finally:
             self.svc.engine.max_context = CTX

@@ -883,7 +883,36 @@ inline int ring_slots(size_t T) {
 // The staging buffers a layout holds: the ring, and at least STAGE_GRP for the staged walk's grouped gather.  Counted
 // and taken through this one place, so the bytes the prompt path borrows cover every buffer it writes.
 inline int stage_slots(size_t T) { return std::max(ring_slots(T), STAGE_GRP); }
-constexpr int DQ = 2;              // dequantized-expert ring (FP16 gate/up + down)
+constexpr int DQ = 2;              // dequantized-expert ring slots (FP16 gate/up + down) with the per-expert path
+// The ring's arrays: DQ slots per expert product, or `Gemm::grouped_batch()` of them when STRATA_PROMPT_BATCHED_GEMM
+// batches a group's experts into one launch - then all G of the group's dequantized weights are live at the moment
+// of the launch, so the ring must be G deep.
+constexpr int DQ_MAX = kMaxGroupExperts;
+// STRATA_PROMPT_GEMM_OVERLAP=1 runs the grouped arm's DEQUANT on its own stream so it overlaps the group GEMMs
+// instead of alternating with them on the compute stream.  The two stages are complementary - the dequantizer is
+// write-bandwidth-bound (555-578 GB/s standalone, measured) and the grouped GEMM is latency-bound (~12% of the WMMA
+// peak in flight) - and serialized in-engine they reach only 55-70% and ~35% of those ceilings.  The ring doubles
+// (two groups in flight) and the dequant of group k+2 waits on the GEMM of group k, so the schedule is a strict
+// double buffer.  Bit-identical by construction: same kernels, same inputs, same order within each stage; only the
+// stream changes, so any output difference is a bug (gate: bench/gyro/batched-gemm-quality.sh).
+inline bool overlap_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PROMPT_GEMM_OVERLAP");
+        return v != nullptr && v[0] != 0 && v[0] != '0';
+    }();
+    return on;
+}
+// STRATA_PF_TQ_GEMM=1: the fused trellis expert GEMM (wmma_gemm.cu, strata_wmma_grouped_tq_*) - the group's weights
+// are decoded from each expert's packed blob straight into the tile's LDS panel, so a native trellis layer's FP16
+// ring is not filled at all (the dequantize-then-GEMM arm, the 0.2.7 default, is the only path otherwise).  Opt-in:
+// the two arms are the same products with the same dequantizer, but the fused one is a different kernel.
+inline bool tq_gemm_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PF_TQ_GEMM");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
 // The BF16-weight projections (hyper-connection, SSM alpha/beta, indexer, router, shared gate, PLE key/value) take
 // BF16 activations here and FP32 ones in decode. STRATA_PREFILL_BF16X2=1 adds each activation's BF16 remainder as a
 // second GEMM (Y = W.hi + W.lo, ~16 mantissa bits): a router that picks its top 10 from the same x decode would.
@@ -1569,6 +1598,7 @@ struct Prefill::Impl {
     int64_t T = 0, T_max = 0;
     bool borrowed = false, borrow_spill = false;
     cudaStream_t cs = nullptr, copy = nullptr;
+    cudaStream_t dq = nullptr;               // the dequant stream (STRATA_PROMPT_GEMM_OVERLAP=1)
     Gemm gemm;
     std::vector<void*> owned;
     // chunk buffers
@@ -1674,8 +1704,21 @@ struct Prefill::Impl {
     int32_t* grp_host = nullptr;
     int32_t* grp_dev = nullptr;          // its device alias
     size_t grp_n = 0, grp_tk = 0;        // int32s allocated; T_max * K (the offset of slot, and of src past it)
-    uint16_t* dq_gu[DQ] = {};
-    uint16_t* dq_d[DQ] = {};
+    // The dequantized-expert ring.  Slot q holds one expert's FP16 gate/up (1280 x N) and down (N x 640) matrices.
+    // dq_n slots are live: DQ for the per-expert path, G = Gemm::grouped_batch() for the batched one.  The slots of
+    // each product are one contiguous block (`*_blk`), which is what lets the batched kernel address the group's
+    // weight matrix l as W_base + l*N*K - so the two arrays are laid out as blocks, never interleaved.
+    uint16_t* dq_gu[DQ_MAX] = {};
+    uint16_t* dq_d[DQ_MAX] = {};
+    uint16_t *dq_gu_blk = nullptr, *dq_d_blk = nullptr;
+    int dq_n = DQ;                           // slots in use (DQ, or the batched GEMM's group width)
+    // STRATA_PF_TQ_GEMM: the fused trellis arm reads packed blobs instead of the ring.  A group member's blob is
+    // copied into this buffer (batch * the layout's blob bytes) on the compute stream as it is visited, so the
+    // expert's staging slot is released AT ONCE - holding it until the group's GEMMs starved the copy pipeline
+    // (measured: the fused arm was 8-28% slower with the slot held).  grp_blob then points into here.
+    std::vector<const uint8_t*> grp_blob;
+    uint8_t* tq_pack = nullptr;
+    size_t tq_stride = 0;
     // Few-row experts on the FP16 path (fewrows.hpp, STRATA_PF_FEWROWS): fr_xq: the layer's T rows as q8_1 (the grouped
     // kernels' activations); fr_rec: one plan record per expert position of the layer; fr_scr: the grouped kernels' scratch.
     void* fr_xq = nullptr;
@@ -1699,6 +1742,8 @@ struct Prefill::Impl {
     std::unique_ptr<PrefillWarmer> warmer;   // STRATA_PREFILL_WARM=1: the per-layer walk's page warming
     std::vector<std::vector<int64_t>> warm_prev;   // per layer: the file-tier experts of the previous chunk
     cudaEvent_t copied[RING_MAX] = {}, used[RING_MAX] = {};
+    cudaEvent_t dq_done[DQ_MAX] = {}, gemm_done[2] = {};   // the overlap schedule's two hand-offs
+    int batch = DQ;                          // experts per grouped GEMM launch (the ring may be deeper)
     bool stage_live[RING_MAX] = {};
     // the event that releases each ring slot: its own `used`, or - when an MMQ group is gathered in one launch - the
     // `used` of the last slot gathered with it, recorded once for all of them (a later record only waits longer)
@@ -1885,12 +1930,16 @@ void Prefill::release() {
     if (impl_->fr_rec) cudaFree(impl_->fr_rec);
     if (impl_->fr_scr) cudaFree(impl_->fr_scr);
     if (impl_->i8_rec) cudaFree(impl_->i8_rec);
+    if (impl_->dq) cudaStreamDestroy(impl_->dq);
+    for (int i = 0; i < DQ_MAX; ++i) if (impl_->dq_done[i]) cudaEventDestroy(impl_->dq_done[i]);
+    for (int i = 0; i < 2; ++i) if (impl_->gemm_done[i]) cudaEventDestroy(impl_->gemm_done[i]);
     if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
     if (impl_->ple_copy) (void) cudaStreamDestroy(impl_->ple_copy);
     if (impl_->ple_raw_free) (void) cudaEventDestroy(impl_->ple_raw_free);
     if (impl_->kv_released) cudaEventDestroy(impl_->kv_released);
     if (impl_->kv_ready) cudaEventDestroy(impl_->kv_ready);
     if (impl_->grp_host) cudaFreeHost(impl_->grp_host);
+    if (impl_->tq_pack) { cudaFree(impl_->tq_pack); impl_->tq_pack = nullptr; }
     if (impl_->lm.dev) cudaFree(impl_->lm.dev);
     if (impl_->lm.R_host) cudaFreeHost(impl_->lm.R_host);
     if (impl_->lm.tab_host) cudaFreeHost(impl_->lm.tab_host);
@@ -2560,6 +2609,10 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         m.tok_up.init((size_t) chunk);
     }
     if (cudaStreamCreateWithFlags(&m.copy, cudaStreamNonBlocking) != cudaSuccess) { err = "prefill: copy stream"; return false; }
+    if (overlap_on() && cudaStreamCreateWithFlags(&m.dq, cudaStreamNonBlocking) != cudaSuccess) {
+        err = "prefill: dequant stream";
+        return false;
+    }
     const size_t T = (size_t) chunk;
     m.T_max = chunk;
     m.borrowed = borrow != nullptr;
@@ -2569,6 +2622,10 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     for (int i = 0; i < ring_cap(); ++i) {
         if (cudaEventCreateWithFlags(&m.copied[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
         if (cudaEventCreateWithFlags(&m.used[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
+    }
+    if (overlap_on()) {
+        for (int i = 0; i < DQ_MAX; ++i) if (cudaEventCreateWithFlags(&m.dq_done[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
+        for (int i = 0; i < 2; ++i) if (cudaEventCreateWithFlags(&m.gemm_done[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
     }
     if (!m.stager) {
         m.stager = std::make_unique<Stager>();
@@ -2901,7 +2958,20 @@ bool Prefill::carve(size_t T, void* alloc) {
         }
         if (base == nullptr) ok = false;
     }
-    for (int i = 0; i < DQ; ++i) { m.dq_gu[i] = o.take<uint16_t>(kFF2 * kEmbd, ok); m.dq_d[i] = o.take<uint16_t>(kEmbd * kFF, ok); }
+    m.batch = std::max<int>(DQ, Gemm::grouped_batch());
+    // two groups in flight when the dequant overlaps the GEMMs, one otherwise
+    m.dq_n = (overlap_on() && m.batch > DQ) ? 2 * m.batch : m.batch;
+    if (overlap_on()) {
+        // the A/B hook: one line per process, so an arm's knob state is read from the log it produced
+        std::fprintf(stderr, "strata prefill: dequant/GEMM overlap on (batch %d, ring %d slots)\n", m.batch, m.dq_n);
+    }
+    m.dq_gu_blk = o.take<uint16_t>((size_t) m.dq_n * kFF2 * kEmbd, ok);
+    m.dq_d_blk = o.take<uint16_t>((size_t) m.dq_n * kEmbd * kFF, ok);
+    for (int i = 0; i < m.dq_n; ++i) {
+        m.dq_gu[i] = m.dq_gu_blk + (size_t) i * kFF2 * kEmbd;
+        m.dq_d[i] = m.dq_d_blk + (size_t) i * kEmbd * kFF;
+    }
+    m.grp_blob.assign((size_t) m.dq_n, nullptr);   // STRATA_PF_TQ_GEMM's open group (see grp_blob's comment)
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
         const size_t ids_rows = mmq_ids_rows(T);
@@ -3822,7 +3892,13 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, src), tail),
                                        hcr ? hc_set_bytes(T, f16_io) : (uint64_t) 0}), ok);
-    for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(kFF2 * kEmbd, ok); o.take<uint16_t>(kEmbd * kFF, ok); }
+    // the same slots `carve` lays out, counted the same way (the batched arm's ring is `Gemm::grouped_batch()` deep)
+    {
+        const int batch0 = std::max<int>(DQ, Gemm::grouped_batch());
+        const int dq_n = (overlap_on() && batch0 > DQ) ? 2 * batch0 : batch0;
+        o.take<uint16_t>((size_t) dq_n * kFF2 * kEmbd, ok);
+        o.take<uint16_t>((size_t) dq_n * kEmbd * kFF, ok);
+    }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
         const size_t ids_rows = mmq_ids_rows(T);
@@ -5631,8 +5707,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // C-1: the grid reaches the batch's last query's n_bid (they rise with the position)
                         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * strata::kernels::kStepCount +
                                                                                 strata::kernels::kStepNBid)] + 1;
-                        // the scores on tensor cores (3xTF32: FP32-level, not bitwise), below sm_80 the FP32 tiled kernel with STRATA_SELECT_SIMT=1;
-                        // STRATA_SELECT_OLD=1: the warp kernel
+                        // the scores on tensor cores (3xTF32: FP32-level, not bitwise); the scorer arm is picked inside
+                        // qsa_block_scores_tc by architecture (gfx12 WMMA; gfx1100 WMMA under the STRATA_SELECT_WMMA=1
+                        // opt-in; sm80+ TF32; below sm_80 the FP32 tiled kernel with STRATA_SELECT_SIMT=1), and the arm
+                        // that ran is printed by the dispatcher once; STRATA_SELECT_OLD=1 forces the warp kernel.
                         static const bool old_sel = std::getenv("STRATA_SELECT_OLD") != nullptr;
                         bool tp_call = false;
 #if !defined(STRATA_GPU_METAL)
@@ -6050,7 +6128,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // launches over the experts in id order, each at most kMaxBatch experts (STRATA_PF_BATCH: below)
                         // of which at most a third of the ring streamed: the next batch's blobs arrive while one computes.
                         // An expert the routing did not pick has no tiles; its ring slot is given back with its batch.
-                        const size_t per = (size_t) std::max(1, m.ring / 3);
+                        const size_t per_unbounded = (size_t) std::max(1, m.ring / 3);
+                        // and at most the stager's pinned ring of them: a batch spanning more unpinned jobs than that
+                        // deadlocks - its last copy waits for a host buffer whose previous DMA waits for this batch
+                        // (nicjunjie/Strata-rdna3 4037855ee: 32K chunks, IQ3 128K / IQ4 32K hung)
+                        const size_t per = m.stager ? std::min(per_unbounded, (size_t) std::max(1, m.stager->kRing))
+                                                    : per_unbounded;
 #ifdef STRATA_WITH_LOOP
                         size_t k = seq_start[sidx];
                         const size_t kend = seq_start[sidx + 1];
@@ -7473,6 +7556,108 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             gg_nslots = 0;
                             gg.first = gg.n;
                         };
+                        // STRATA_PROMPT_BATCHED_GEMM: a group of `m.batch` experts' two GEMMs as ONE launch
+                        // each; the group is consecutive entries of `order` (ascending expert id, so the pack's
+                        // slot order is untouched).  `gemm_group` issues the launch and falls back to the
+                        // per-expert calls when the kernel declines it; `flush_group` is the group's product
+                        // sequence - gate/up, the group's swiglu and Hadamard folds, then down - which is what the
+                        // per-expert path does one expert at a time.  With the knob off, `compute` below runs the
+                        // original sequence verbatim and neither lambda is reached.
+                        const int batch_g = m.batch > DQ ? m.batch : 0;
+                        // STRATA_PF_TQ_GEMM: the fused trellis arm for this layer - decided BEFORE any entry is
+                        // visited, because on it the ring is never filled (there is nothing to fall back to).  Only a
+                        // native pack's trellis layer with no NVFP4 tail and whole-panel K widths qualifies.
+                        const bool tq_layer =
+                            batch_g > 0 && lay.native && tq_gemm_on() &&
+                            lay.fmt[(size_t) l].tail_off == 0 &&
+                            strata_wmma_tq_supported(lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].n_ff,
+                                                     lay.fmt[(size_t) l].n_embd, false) &&
+                            strata_wmma_tq_supported(lay.fmt[(size_t) l].d_type, lay.fmt[(size_t) l].n_ff,
+                                                     lay.fmt[(size_t) l].n_embd, true);
+                        const bool ov = !tq_layer && overlap_on() && batch_g > 0;
+                        size_t pend_j0 = 0, pend_n = 0;
+                        auto gemm_group = [&](int proj, size_t j0, size_t n) -> bool {
+                            if (n == 0) return true;
+                            if (tq_layer) {
+                                // the fused trellis arm: each member's weights are decoded from its packed blob into
+                                // the tile's LDS panel; nothing was written to the ring (see wmma_gemm.cu)
+                                const auto& f = lay.fmt[(size_t) l];
+                                int32_t roff[kMaxGroupExperts], rne[kMaxGroupExperts];
+                                const uint8_t* ptrs[kMaxGroupExperts];
+                                for (size_t i = 0; i < n; ++i) {
+                                    const int32_t e = order[j0 + i];
+                                    roff[i] = m.off[(size_t) e];
+                                    rne[i] = m.cnt[(size_t) e];
+                                    ptrs[i] = m.grp_blob[(j0 + i) % (size_t) m.dq_n];
+                                }
+                                const bool ok = proj == 0
+                                    ? strata_wmma_grouped_tq_gu(ptrs, (int) f.gu_type, 0 /* gate: blob + 0 */,
+                                                                (int64_t) f.up_off, m.Xs, m.GU, roff, rne, (int) n,
+                                                                (int64_t) f.n_ff, (int64_t) f.n_embd, (int64_t) 1280,
+                                                                0.0f, m.cs)
+                                    : strata_wmma_grouped_tq_down(ptrs, (int) f.d_type, (int64_t) f.down_off, m.Hh, m.Dm,
+                                                                  roff, rne, (int) n, (int64_t) f.n_ff,
+                                                                  (int64_t) f.n_embd, (int64_t) N, 0.0f, m.cs);
+                                if (!ok) err = "prefill: the fused expert GEMM declined a shape it was picked for";
+                                return ok;
+                            }
+                            const uint16_t* Xb = proj == 0 ? m.Xs : m.Hh;
+                            // The group's slots are consecutive from its FIRST member's ring slot.  With the
+                            // overlap the ring is two groups deep, so odd groups live in the upper half and the
+                            // kernel's `W_base + l*N*K` must start there - passing the ring base made every odd
+                            // group compute with the previous group's weights (caught by the bit-exactness gate:
+                            // different text, 1.1-nat logprob deltas).
+                            const size_t q0 = j0 % (size_t) m.dq_n;
+                            const uint16_t* Wb = (proj == 0 ? m.dq_gu_blk : m.dq_d_blk) +
+                                                 q0 * (proj == 0 ? (size_t) 1280 * 2560 : (size_t) 2560 * 640);
+                            float* Yb = proj == 0 ? m.GU : m.Dm;
+                            const int64_t Nn = proj == 0 ? 1280 : N;
+                            const int64_t Kk = proj == 0 ? N : 640;
+                            const int64_t ld = proj == 0 ? 1280 : N;
+                            if (n <= (size_t) kMaxGroupExperts) {
+                                // every entry of the group is filled, so a short group cannot hand the launch a
+                                // stale row offset; `ok_g` only decides whether the launch is offered at all
+                                int32_t roff[kMaxGroupExperts], rne[kMaxGroupExperts];
+                                bool ok_g = n >= 2;
+                                for (size_t i = 0; i < n; ++i) {
+                                    const int32_t e = order[j0 + i];
+                                    roff[i] = m.off[(size_t) e];
+                                    rne[i] = m.cnt[(size_t) e];
+                                    ok_g = ok_g && rne[i] > 0;
+                                }
+                                if (ok_g && m.gemm.f16_grouped(Xb, Wb, Yb, roff, rne, (int) n, Nn, Kk, ld)) return true;
+                            }
+                            // the fallback arm: the same per-expert call the engine has always made
+                            for (size_t i = 0; i < n; ++i) {
+                                const size_t j = j0 + i;
+                                const int32_t e = order[j];
+                                const int64_t o0 = m.off[(size_t) e];
+                                m.gemm.f16(Xb + o0 * Kk, proj == 0 ? m.dq_gu[j % (size_t) m.dq_n] : m.dq_d[j % (size_t) m.dq_n],
+                                           Yb + o0 * ld, m.cnt[(size_t) e], Nn, Kk, ld);
+                            }
+                            return true;
+                        };
+                        auto flush_group = [&](size_t j0, size_t n) -> bool {
+                            if (n == 0) return true;
+                            if (ov) {
+                                // this group's weights are on the dequant stream: every member must be in its slot
+                                for (size_t i = 0; i < n; ++i)
+                                    cudaStreamWaitEvent(m.cs, m.dq_done[(j0 + i) % (size_t) m.dq_n], 0);
+                            }
+                            pt.mark(kPfGemmGU, cs);
+                            if (!gemm_group(0, j0, n)) return false;
+                            for (size_t i = 0; i < n; ++i) {
+                                const int32_t e = order[j0 + i];
+                                const int64_t o0 = m.off[(size_t) e], ne_g = m.cnt[(size_t) e];
+                                swiglu_interleaved(m.GU + o0 * 1280, m.Hh + o0 * 640, ne_g, m.cs);
+                                if (had_d) strata::kernels::hadamard_rows_f16(m.Hh + o0 * 640, ne_g, 640, had_block, had_sh, m.cs);
+                            }
+                            pt.mark(kPfGemmD, cs);
+                            if (!gemm_group(1, j0, n)) return false;
+                            // this ring half is free again once the down product has read it
+                            if (ov) cudaEventRecord(m.gemm_done[(j0 / n) & 1], m.cs);
+                            return true;
+                        };
                         // one expert's products from its blob on the device; `slot` (a ring slot, or -1 for a resident
                         // expert) is released once the blob is read; `cslot`: the expert-cache slot the blob is in (-1:
                         // a ring slot or the peer's), which STRATA_MMQ_DIRECT reads in place
@@ -7742,18 +7927,78 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     return true;
                                 }
                             }
-                            const int q = (int) (j % DQ);
+                            const int q = (int) (j % (size_t) m.dq_n);
+                            if (tq_layer) {
+                                // the fused arm: this expert's packed blob IS its weights - nothing is dequantized.
+                                // Copy the blob into the group's packed buffer (1.31 MB against the 9.83 MB the old
+                                // arm wrote, and the 9.83 MB its GEMMs read back) and release the staging slot at
+                                // once, so the copy queue keeps running ahead as it does on the dequant arm.
+                                const auto& f = lay.fmt[(size_t) l];
+                                if (m.tq_pack == nullptr) {
+                                    // The slot is as wide as the pack's widest fused layer: a native IQ pack mixes
+                                    // formats across layers (UD-IQ3_XXS: IQ2_S / IQ3_XXS / IQ4_XS gate+up, IQ4_NL /
+                                    // Q2_0 down), so the blob bytes differ layer to layer; the trellis packs happen
+                                    // to be uniform.  Each layer still packs its own bytes at q * f.bytes.
+                                    m.tq_stride = f.bytes;
+                                    for (size_t ll = 0; ll < lay.fmt.size(); ++ll) {
+                                        const auto& ff = lay.fmt[ll];
+                                        if (ff.tail_off != 0) continue;
+                                        if (strata_wmma_tq_supported(ff.gu_type, ff.n_ff, ff.n_embd, false) &&
+                                            strata_wmma_tq_supported(ff.d_type, ff.n_ff, ff.n_embd, true) &&
+                                            ff.bytes > m.tq_stride)
+                                            m.tq_stride = ff.bytes;
+                                    }
+                                    if (cudaMalloc(&m.tq_pack, (size_t) batch_g * m.tq_stride) != cudaSuccess) {
+                                        m.tq_pack = nullptr;
+                                        err = "prefill: no VRAM for the fused expert GEMM's packed group buffer";
+                                        return false;
+                                    }
+                                    std::fprintf(stderr, "strata prefill: fused expert GEMM (types %d/%d), packed group "
+                                                         "buffer %.1f MiB\n", (int) f.gu_type, (int) f.d_type,
+                                                 (double) (batch_g * m.tq_stride) / 1048576.0);
+                                }
+                                uint8_t* dst = m.tq_pack + (size_t) q * (size_t) f.bytes;
+                                cudaMemcpyAsync(dst, blob_dev, f.bytes, cudaMemcpyDeviceToDevice, m.cs);
+                                if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
+                                m.grp_blob[(size_t) q] = dst;
+                                if (pend_n == 0) pend_j0 = j;
+                                if (++pend_n == (size_t) batch_g) {
+                                    if (!flush_group(pend_j0, pend_n)) return false;
+                                    pend_j0 += pend_n;
+                                    pend_n = 0;
+                                }
+                                return true;
+                            }
+                            const cudaStream_t ds = ov ? m.dq : m.cs;
+                            if (ov && pend_n == 0 && j >= (size_t) 2 * batch_g) {
+                                // group k's slots are reused by group k+2: its dequant waits for group k's GEMMs
+                                cudaStreamWaitEvent(ds, m.gemm_done[(j / (size_t) batch_g) & 1], 0);
+                            }
+                            if (ov && slot >= 0) cudaStreamWaitEvent(ds, m.copied[slot], 0);
                             if (lay.native) {
                                 // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
                                 const auto& f = lay.fmt[(size_t) l];
                                 constexpr int kNvfp4 = (int) strata::quant::Type::NVFP4;
                                 strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
-                                                                   m.dq_gu[q], m.cs,
+                                                                   m.dq_gu[q], ds,
                                                                    (f.gu_type == kNvfp4 && f.tail_off) ? (const float*) (blob_dev + f.tail_off) : nullptr);
-                                strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[q], m.cs,
+                                strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[q], ds,
                                                                 (f.d_type == kNvfp4 && f.tail_off) ? (const float*) (blob_dev + f.tail_off) + 2 : nullptr);
                             } else {
-                                blob_dequant_f16(blob_dev, m.dq_gu[q], m.dq_d[q], m.cs);
+                                blob_dequant_f16(blob_dev, m.dq_gu[q], m.dq_d[q], ds);
+                            }
+                            if (slot >= 0) cudaEventRecord(m.used[slot], ds);
+                            if (batch_g) {
+                                // the batched arm: this expert's dequantized weights stay in the ring (slot q) and
+                                // the group's products are issued once, when the group is full
+                                if (ov) cudaEventRecord(m.dq_done[q], ds);
+                                if (pend_n == 0) pend_j0 = j;
+                                if (++pend_n == (size_t) batch_g) {
+                                    if (!flush_group(pend_j0, pend_n)) return false;
+                                    pend_j0 += pend_n;
+                                    pend_n = 0;
+                                }
+                                return true;
                             }
                             if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
                             const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
@@ -7819,7 +8064,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 } else {
                                     if (!group_resident) {   // grouped: the flush waits once, on the group's last copy
                                         pt.mark(kPfWaitCopy, cs);
-                                        cudaStreamWaitEvent(m.cs, m.copied[stage_of[j]], 0);
+                                        if (!ov) cudaStreamWaitEvent(m.cs, m.copied[stage_of[j]], 0);
                                     }
                                     if (!compute(j, m.stage_dev[stage_of[j]], stage_of[j], -1)) return false;
                                     --pending;   // compute recorded the slot's release event before any reuse
@@ -7868,6 +8113,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         wait_copied(k, (size_t) sl);
                                     }
                                     cur_entry = k;
+                                    if (!ov) cudaStreamWaitEvent(m.cs, m.copied[sl], 0);
                                     if (!compute(j, m.stage_dev[sl], sl, -1)) return false;
                                     consumed = ++k;
                                     if (!group_gather || gg_nslots == 0) give_back(consumed);   // its group was gathered
@@ -7883,6 +8129,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             release_to(m.g->n_expert);
                         }
+                        // the batched arm's last, short group (the layer's expert count is rarely a multiple of
+                        // the group width); a no-op with the knob off and for every full group already flushed
+                        if (batch_g && !flush_group(pend_j0, pend_n)) return false;
                     }
                     pt.mark(kPfCombine, cs);
                     if (cpu_fut.valid()) {   // set_cpu_pool: the CPU's rows into Dm's tail, row_sd 1 (s_down is in them)

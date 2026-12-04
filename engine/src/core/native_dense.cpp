@@ -2,6 +2,7 @@
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/run_manifest.hpp"
 #include <cstdlib>
+#include "strata/core/requant.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/fused_gr.hpp"
@@ -22,6 +23,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -369,6 +371,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         int max_in = 0;
         uint64_t total = 0, hc_q8_bytes = 0, allocated = 0, hc_q8_skipped_bytes = 0, hc_q8_skipped = 0;
         std::vector<uint64_t> per_layer;
+        uint64_t requant_before = 0, requant_after = 0;   // STRATA_DENSE_IQ4: the bytes this site requantized
+        size_t requant_tensors = 0;
+        const bool iq4 = strata::core::dense_iq4_enabled();
         uint64_t split_count = 0, split_tensors = 0;
         std::set<uint64_t> split_numbers;
         bool have_architecture = false;
@@ -478,8 +483,30 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 const bool do_inplace = tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&
                                         strata::kernels::native_q8_0_inplace_enabled() &&
                                         strata::kernels::native_q8_0_inplace_eligible((int) ref.ne0, (int) ref.ne1);
+                // STRATA_DENSE_IQ4: the GGUF-native dense projections are Q8_0 here, and requantizing them to
+                // IQ4_NL nearly halves their VRAM.  The PLE key is out of scope (the contract: PLE untouched),
+                // and the requant is per tensor: a tensor it cannot handle keeps its original type and bytes.
+                int out_type = (int) tensor.type;
+                uint64_t out_bytes = bytes;
+                std::vector<uint8_t> requantized;
+                if (iq4 && tensor.name != "blk.1.ple_key.weight" &&
+                    strata::core::requantizable(out_type, GGML_TYPE_IQ4_NL, ref.ne0)) {
+                    std::string why;
+                    if (strata::core::requantize_rows_append(out_type, (const uint8_t*) gguf.tensor_data(tensor),
+                                                             ref.ne1, ref.ne0, GGML_TYPE_IQ4_NL, requantized, why)) {
+                        out_type = (int) GGML_TYPE_IQ4_NL;
+                        out_bytes = strata::kernels::native_mmvq_weight_bytes(out_type, (int) ref.ne0, (int) ref.ne1);
+                        requant_before += bytes;
+                        requant_after += out_bytes;
+                        ++requant_tensors;
+                    } else {
+                        std::fprintf(stderr, "strata generate: STRATA_DENSE_IQ4 keeps %s at its native type (%s)\n",
+                                     tensor.name.c_str(), why.c_str());
+                        requantized.clear();
+                    }
+                }
                 void* allocation = nullptr;
-                auto status = cudaMalloc(&allocation, bytes);
+                auto status = cudaMalloc(&allocation, out_bytes);
                 DevicePtr data(allocation);
                 if (status == cudaSuccess) {
                     if (do_inplace) {
@@ -488,26 +515,29 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                                                                (int) ref.ne1);
                         status = cudaMemcpy(data.get(), host.data(), bytes, cudaMemcpyHostToDevice);
                     } else {
-                        status = cudaMemcpy(data.get(), gguf.tensor_data(tensor), bytes, cudaMemcpyHostToDevice);
+                        const void* host_src = requantized.empty() ? gguf.tensor_data(tensor) : requantized.data();
+                        status = cudaMemcpy(data.get(), host_src, out_bytes, cudaMemcpyHostToDevice);
                     }
                 }
                 if (status != cudaSuccess) {
                     err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
                 }
                 max_in = (std::max)(max_in, (int) ref.ne0);
-                total += bytes;
-                allocated += alloc_bytes(bytes);
+                total += out_bytes;
+                allocated += alloc_bytes(out_bytes);
                 {
                     const int64_t layer = layer_of(tensor.name);
                     if (layer >= 0) {
                         if (per_layer.size() <= (size_t) layer) per_layer.resize((size_t) layer + 1, 0);
-                        per_layer[(size_t) layer] += bytes;
+                        per_layer[(size_t) layer] += out_bytes;
                     }
                 }
                 // STRATA_Q8_PACKED=1: a second, packed copy of an eligible Q8_0 matrix for the decode MMVQ (the GGUF
                 // copy stays: the prompt path's GEMMs read it).
                 DevicePtr packed;
-                if (!do_inplace && tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&   // the PLE has its own kernel
+                // (out_type == 8: with the requant on, out_type is IQ4_NL here and the packed Q8_0 layout has no
+                // subject matter; the block then also packs the very bytes that were uploaded, out_bytes == bytes)
+                if (!do_inplace && out_type == 8 && tensor.name != "blk.1.ple_key.weight" &&   // the PLE has its own kernel
                     strata::kernels::native_q8_0_packed_enabled() &&
                     strata::kernels::native_q8_0_packed_eligible((int) ref.ne0, (int) ref.ne1)) {
                     std::vector<uint8_t> host(bytes);
@@ -524,10 +554,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     }
                 }
                 if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: the dense formats as held, and the packed copies
-                    strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) tensor.type), 1, bytes);
+                    strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) out_type), 1, out_bytes);
                     if (packed) strata::core::manifest::instance().tensors("dense_packed_copy", "Q8_0", 1, bytes);
                 }
-                pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), std::move(packed), do_inplace});
+                pending.push_back(Pending{&ref, out_type, out_bytes, std::move(data), std::move(packed), do_inplace});
             }
             if (strata::core::manifest::enabled()) {
                 const char* v = std::getenv("STRATA_HC_Q8");
@@ -669,6 +699,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         allocated_ = allocated;
         if (hc_q8_skipped != 0 && strata::core::manifest::enabled())   // STRATA_MANIFEST: what the stage filter did not copy
             strata::core::manifest::instance().tensors("dense_hc_q8_out_of_stage_not_copied", "Q8_0", hc_q8_skipped, hc_q8_skipped_bytes);
+        if (requant_tensors > 0)
+            std::fprintf(stderr, "strata generate: dense projections requantized to IQ4_NL (%zu tensors, "
+                                 "%.1f MiB, -%.1f MiB)\n",
+                         requant_tensors, (double) requant_after / 1048576.0,
+                         (double) (requant_before - requant_after) / 1048576.0);
+        else if (iq4)
+            std::fprintf(stderr, "strata generate: STRATA_DENSE_IQ4: no dense projection was requantizable\n");
         if (hc_q8_env())
             std::fprintf(stderr, "strata: STRATA_HC_Q8=1: %.2f GiB of Q8_0 hyper-connection projections for the verify read\n",
                          (double) hc_q8_bytes / 1073741824.0);

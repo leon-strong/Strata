@@ -1677,4 +1677,50 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     f16(X, scratch_, Y, T, N, K, ldy, beta);
 }
 
+// The prompt path's batched expert GEMM - see include/strata/prefill/gemm.hpp.  STRATA_PROMPT_BATCHED_GEMM=1 turns
+// the arm on; the group's width is the dequantized-weight ring's depth, so the two must agree (prefill.cpp sizes
+// the ring from this call, both when it counts its buffers and when it lays them out).
+int Gemm::grouped_batch() {
+    static const int n = [] {
+        const char* v = std::getenv("STRATA_PROMPT_BATCHED_GEMM");
+        if (v == nullptr || v[0] == 0 || v[0] == '0') return 0;      // opt-in, and 0 means the shipped path
+        const char* g = std::getenv("STRATA_PROMPT_BATCHED_GEMM_GROUP");
+        int k = g != nullptr ? std::atoi(g) : 8;
+        if (k > kMaxGroupExperts) k = kMaxGroupExperts;
+        if (k < 2) k = 2;
+        return k;
+    }();
+    return n;
+}
+
+bool Gemm::f16_grouped(const uint16_t* X_base, const uint16_t* W_base, float* Y_base,
+                       const int32_t* off, const int32_t* ne, int count, int64_t N, int64_t K, int64_t ldy) {
+    const int batch = grouped_batch();
+    if (batch < 2 || count < 2 || count > batch) return false;
+    if (N <= 0 || K <= 0) return false;
+    if (ldy <= 0) ldy = N;
+#ifdef STRATA_USE_HIP
+    // The engine's group bound and the kernel's kernarg table are the same number.
+    static_assert(kMaxGroupExperts == STRATA_WMMA_GROUP_MAX, "the kernel's group table is kMaxGroupExperts wide");
+    // The batched tile is FP16 only: the prompt path's expert GEMMs are, and a bf16 group would need its own
+    // accumulation-order parity argument before it could ride this arm.
+    const bool ran = strata_wmma_grouped_f16(X_base, W_base, Y_base, off, ne, count, N, K, ldy, 0.0f, stream_);
+    // One line per process: the arm is opt-in, and a build without STRATA_WMMA_GFX11 (or anything but a gfx11
+    // device) declines every batch - which would otherwise read as a patch that changed nothing.  A/B arms are
+    // confirmed from this line, not from the timings.
+    static bool said = false;
+    if (!said) {
+        said = true;
+        std::fprintf(stderr, "strata: prompt batched GEMM %s (group %d, T=%d N=%d K=%d ldy=%d)\n",
+                     ran ? "on the gfx11 WMMA kernel" : "declined by the WMMA kernel; per-expert calls run instead",
+                     batch, count, (int) N, (int) K, (int) ldy);
+    }
+    if (ran) return true;
+#else
+    (void) X_base; (void) W_base; (void) Y_base; (void) off; (void) ne; (void) N; (void) K; (void) ldy;
+#endif
+    // Declined (not gfx11, K % 16, an unsupported count, a CUDA build): the caller runs its per-expert calls.
+    return false;
+}
+
 }  // namespace strata::prefill

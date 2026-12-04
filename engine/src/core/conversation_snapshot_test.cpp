@@ -109,8 +109,17 @@ struct Fixture {
             }
         }
         if (fmt==3) {
-            alloc(st.k_q,sizes[0]); alloc(st.v_q4,sizes[1]); alloc(st.k_scale,sizes[2]);
-            sources[0]=st.k_q; sources[1]=st.v_q4; sources[2]=st.k_scale;
+            alloc(st.k_q,slot_rows*per); alloc(st.k_scale,slot_rows*(g.head_dim/64)*2);
+            alloc(st.v_q4,slot_rows*kv_q4_bytes_per_head((int)g.head_dim));
+            if (mode) {
+                // the streamed hybrid's host copy: K codes + scales + Q4_0 V, with v_q/v_scale aliased onto K's
+                // buffers (the K appender writes the V half into the same memory - layer.cpp)
+                alloc(st.host.k_q,sizes[0],true); alloc(st.host.k_scale,sizes[2],true);
+                alloc(st.host.v_q4,sizes[1],true);
+                st.host.v_q = st.host.k_q; st.host.v_scale = st.host.k_scale;
+            }
+            sources[0]=mode?st.host.k_q:st.k_q; sources[1]=mode?st.host.v_q4:st.v_q4;
+            sources[2]=mode?st.host.k_scale:st.k_scale;
         } else if (fmt==kKvQ4) {
             alloc(st.k_q4,slot_rows*per); alloc(st.v_q4,slot_rows*per);
             if (mode && single_host) {st.host.k_q4=static_cast<uint8_t*>(mapped[0]); st.host.v_q4=static_cast<uint8_t*>(mapped[1]);}
@@ -585,17 +594,17 @@ int main() {
     int devices=0;
     if (cudaGetDeviceCount(&devices)!=cudaSuccess || !devices) return 77;
     for (int fmt : std::array<int,4>{kKvF16,kKvInt8,kKvQ4,3}) for (int mode : {0,1,2}) {
-        if (fmt==3 && mode!=0) continue;
+        if (fmt==3 && mode==2) continue;   // the drafter's ring is plain INT8 under --kv k8v4 (mtp.cpp)
         Fixture f(fmt,mode);
         if (fmt==3) {
             std::string err;
             ConversationKv invalid;
-            for (int unsupported : {1,2}) {
+            for (int unsupported : {2}) {   // mode 1 streams like every other format now
                 f.state.kv_mode=unsupported;
-                check(conversation_kv_bytes(f.state,f.g,9,true)==0,"hybrid streaming/ring rejected without block-mover abort");
-                check(!conversation_kv_save(invalid,f.state,f.g,9,true,err),"hybrid streaming/ring capture fails closed");
+                check(conversation_kv_bytes(f.state,f.g,9,true)==0,"hybrid ring rejected without block-mover abort");
+                check(!conversation_kv_save(invalid,f.state,f.g,9,true,err),"hybrid ring capture fails closed");
             }
-            f.state.kv_mode=0;
+            f.state.kv_mode=mode;
         }
         {
             std::string err;
@@ -691,6 +700,6 @@ int main() {
 #endif
     for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {0,1}) for (int experts : {256,512})
         full_session(fmt,mode,experts);
-    for (int experts : {256,512}) full_session(3,0,experts);
+    for (int mode : {0,1}) for (int experts : {256,512}) full_session(3,mode,experts);
     std::printf("conversation_snapshot_test: %d checks passed\n",checks);
 }

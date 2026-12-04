@@ -28,6 +28,7 @@ from serve.server import (  # noqa: E402
     load_shared_settings,
     serve,
 )
+from serve.server_parts.base import advertised_context  # noqa: E402
 
 WEB = Path(__file__).resolve().parent / "web"
 
@@ -66,7 +67,7 @@ class TestModelsOpenAISchema6686(unittest.TestCase):
                 self.assertEqual(item["owned_by"], "strata")
                 self.assertEqual(item["object"], "model")
                 self.assertEqual(item["status"]["value"], "loaded")
-                self.assertEqual(item["max_model_len"], 8192)
+                self.assertEqual(item["max_model_len"], advertised_context(8192))
                 self.assertIn("architecture", item)
 
         for path in ("/v1/models/qwen3.8-flash-next-iq3_xxs", "/v1/models/qwen", "/models/qwen"):

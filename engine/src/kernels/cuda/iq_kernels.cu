@@ -29,6 +29,8 @@
 #include "ggml-common.h"
 #include "ggml-common-tq.h"   // APR trellis types (agention llama.cpp fork)
 #include "tq_lut_i8.cuh"       // int8 copy of the trellis codebook (one global scale) for the dp4a dot
+#include "tq_dequant.cuh"      // the trellis fp16 decode (TqInfo, tq_states4, tq_block_16, dq_tq) - also used by the
+                               // fused trellis prompt GEMM (src/prefill/wmma_gemm.cu)
 
 #include <algorithm>
 #include <atomic>
@@ -693,62 +695,8 @@ __device__ __forceinline__ float vec_dot_nvfp4_q8_1(const void* __restrict__ vbq
 // ---------------------------------------------------------------- APR trellis types (ggml 144 TQ2_T, 145 TQK6, 146 TQK7)
 // Transcribed from the agention llama.cpp fork's ggml-cuda/tq.cuh (6d3f2b1b8; format in ggml-common-tq.h).  A
 // 128-value block is 8 lanes of 4 trellis steps (16 values); the dot of lane l reads q8_1 block l/2, ints 4(l&1)..
-template<int TY> struct TqInfo;
-template<> struct TqInfo<144> { using block_t = block_tq2_t; };   // byte-aligned, no K
-template<> struct TqInfo<145> { using block_t = block_tqk6; static constexpr int K = 6; };
-template<> struct TqInfo<146> { using block_t = block_tqk7; static constexpr int K = 7; };
-// Gyro-L: pair trellis (64 steps x K bits, 2 weights per step), the TQ2_T codebook's first pair
-template<> struct TqInfo<147> { using block_t = block_tqp5; static constexpr int K = 5; };
-template<> struct TqInfo<148> { using block_t = block_tqp6; static constexpr int K = 6; };
-template<> struct TqInfo<149> { using block_t = block_tqp7; static constexpr int K = 7; };
-__device__ __forceinline__ float tq_h2f(uint32_t bits) { return __half2float(__ushort_as_half((unsigned short) bits)); }
-// the four unscaled weights of the step with state s: (a.x, a.y, b.x, b.y)
-__device__ __forceinline__ void tq_step(uint32_t s, float2& a, float2& b) {
-    const uint32_t* lut = (const uint32_t*) tq_lut_f16;
-    const uint32_t x = (s & TQ_STATE_MASK) * 0x9e3779b1u;
-    const uint32_t pa = lut[x >> 21], pb = lut[(x >> 10) & 2047u];
-    a = make_float2(tq_h2f(pa & 0xFFFFu), tq_h2f(pa >> 16));
-    b = make_float2(tq_h2f(pb & 0xFFFFu), tq_h2f(pb >> 16));
-}
-// the states of steps 4l..4l+3 of one block (qs is 2-byte aligned: every trellis block has an even size)
-// Compute capability 6.0 (Tesla P100): the block's words are read with ld.global.nc (the weights are read-only; a generic
-// pointer made these LD.E), and TQK6's lane window needs only three words (34 bits from a bit offset of 0 or 8), TQK7's
-// four.  The same bits either way.
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
-#define STRATA_TQ_LD16(p) ((uint32_t) __ldg((const unsigned short*) (p)))
-#else
-#define STRATA_TQ_LD16(p) ((uint32_t) *(p))
-#endif
-template<int TY>
-__device__ __forceinline__ void tq_states4(const uint8_t* qs, int l, uint32_t s[4]) {
-    const uint16_t* qs16 = (const uint16_t*) qs;
-    if constexpr (TY == 144) {   // s_t = qs[(t + 31) % 32] << 8 | qs[t]
-        const uint32_t w01 = STRATA_TQ_LD16(qs16 + 2 * l + 0), w23 = STRATA_TQ_LD16(qs16 + 2 * l + 1);
-        const uint32_t prev = qs[(4 * l + 31) & 31];
-        const uint32_t b0 = w01 & 0xFF, b1 = w01 >> 8, b2 = w23 & 0xFF, b3 = w23 >> 8;
-        s[0] = (prev << 8) | b0;
-        s[1] = (b0 << 8) | b1;
-        s[2] = (b1 << 8) | b2;
-        s[3] = (b2 << 8) | b3;
-    } else {
-        // step t's state: the 16 stream bits from bit (31 - t)*K, circular over 2K u16 words; steps 4l..4l+3 all
-        // lie in the four words from (28 - 4l)*K >> 4
-        constexpr int K = TqInfo<TY>::K, nwords = 2 * K;
-        const int off3 = (28 - 4 * l) * K, wb = off3 >> 4, r = off3 & 15;
-        const int wi1 = wb + 1 >= nwords ? wb + 1 - nwords : wb + 1;
-        const int wi2 = wb + 2 >= nwords ? wb + 2 - nwords : wb + 2;
-        const int wi3 = wb + 3 >= nwords ? wb + 3 - nwords : wb + 3;
-        uint64_t v = (uint64_t) STRATA_TQ_LD16(qs16 + wb) | ((uint64_t) STRATA_TQ_LD16(qs16 + wi1) << 16) |
-                     ((uint64_t) STRATA_TQ_LD16(qs16 + wi2) << 32);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
-        if constexpr (K == 6) {   // r is 0 or 8 here: bits r .. r + 33 < 48, the fourth word is never read
-        } else
-#endif
-        v |= (uint64_t) STRATA_TQ_LD16(qs16 + wi3) << 48;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) s[i] = (uint32_t) (v >> (r + (3 - i) * K)) & 0xFFFFu;
-    }
-}
+// TqInfo, tq_h2f, tq_step, STRATA_TQ_LD16, tq_states4 and the fp16 block decode (tq_block_16, dq_tq) are in
+// tq_dequant.cuh (included above): the fused trellis prompt GEMM decodes with the same code.
 // lane iqs/4 of block kbx against the q8_1 blocks aligned with the block's start (4 per trellis block).  Split in
 // two, like the IQ types' decode-once kernels below: tq_load decodes the lane's 16 codebook values (weight side only),
 // tq_apply does the activation side.  vec_dot_tq_q8_1 is apply(load()), and the decode-once kernels call tq_load once
@@ -3194,9 +3142,7 @@ __global__ void __launch_bounds__(512) native_gu_swiglu_kernel(const unsigned lo
 }
 
 // ---------------------------------------------------------------- dequant (dequantize.cuh)
-template<typename dst_t> __device__ __forceinline__ dst_t cvt(float v);
-template<> __device__ __forceinline__ float cvt<float>(float v) { return v; }
-template<> __device__ __forceinline__ __half cvt<__half>(float v) { return __float2half(v); }
+// cvt lives in tq_dequant.cuh (included above), together with the trellis decode.
 
 template<typename dst_t>
 __device__ void dq_iq2_xxs(const void* vx, int64_t ibs, dst_t* yy, int tid) {
@@ -3528,26 +3474,7 @@ __device__ void dq_nvfp4(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     }
 }
 
-// APR trellis types: one 256-value call = two 128-blocks; thread tid decodes block tid/16, lane (tid/2)%8, steps
-// 2(tid%2)..2(tid%2)+1 (8 values)
-template<int TY, typename dst_t>
-__device__ void dq_tq(const void* vx, int64_t ibs, dst_t* yy, int tid) {
-    const int blk = tid >> 4, l = (tid >> 1) & 7, half = tid & 1;
-    const auto* b = (const typename TqInfo<TY>::block_t*) vx + 2 * ibs + blk;
-    const float d = tq_h2f(b->d);
-    uint32_t s[4];
-    tq_states4<TY>(b->qs, l, s);
-    dst_t* y = yy + blk * 128 + 16 * l + 8 * half;
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        float2 a, c;
-        tq_step(s[2 * half + i], a, c);
-        y[4 * i + 0] = cvt<dst_t>(d * a.x);
-        y[4 * i + 1] = cvt<dst_t>(d * a.y);
-        y[4 * i + 2] = cvt<dst_t>(d * c.x);
-        y[4 * i + 3] = cvt<dst_t>(d * c.y);
-    }
-}
+// APR trellis types: dq_tq (the fp16 pair decode, one 256-value call = two 128-blocks) is in tq_dequant.cuh.
 
 // TQP (Gyro-L): pair trellis; the step's 2 weights are the first pair of TQ2_T state s.
 __device__ __forceinline__ float2 tqp_pair(uint32_t s) {
@@ -3609,6 +3536,274 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         default: break;
     }
 }
+
+// The fused IQ prompt GEMM's tile decode (wmma_gemm.cu, gemm_wmma_grouped_iq_4w): the same values the dequantizers
+// above write, one tile panel at a time.  iq_panel256_h16 is dq_dispatch itself (32 lanes a row, one superblock);
+// iq_panel128_h16 reads the 64-value half of a 128-value panel for the two formats whose K is not a whole number of
+// 256-value superblocks: IQ4_NL (4 blocks) and Q2_0 (2 blocks).  The Q2_0 path keeps dq_q2_0's negative-zero fix.
+__device__ void iq_panel256_h16(int ty, const void* vx, int64_t sb, void* dst, int tid) {
+    dq_dispatch<__half>(ty, vx, sb, reinterpret_cast<__half*>(dst), tid);
+}
+
+__device__ void iq_panel128_h16(int ty, const void* vx, int64_t k0, void* dst, int sub) {
+    __half* y = reinterpret_cast<__half*>(dst);
+    if (ty == 20) {   // IQ4_NL: this half is two 32-value blocks (the CUDA grouped kernel's IQNL branch)
+        const block_iq4_nl* bp = reinterpret_cast<const block_iq4_nl*>(vx) + k0 / 32 + sub * 2;
+        for (int bl = 0; bl < 2; ++bl) {
+            const block_iq4_nl* b = bp + bl;
+            const float d = (float) b->d;
+            __half* o = y + bl * 32;
+            for (int p = 0; p < 16; ++p) {
+                o[p] = cvt<__half>(d * kvalues_iq4nl[b->qs[p] & 0xf]);
+                o[p + 16] = cvt<__half>(d * kvalues_iq4nl[b->qs[p] >> 4]);
+            }
+        }
+    } else if (ty == 42) {   // Q2_0: one 64-value block a half
+        const block_q2_0* b = reinterpret_cast<const block_q2_0*>(vx) + k0 / 64 + sub;
+        const float d = (float) b->d;
+        for (int i = 0; i < 64; ++i) {
+            const int code = (b->qs[i / 4] >> ((i % 4) * 2)) & 3;
+            if (code == 1) {   // the HIP negative-zero fold dq_q2_0 guards (PR #895 / #1474 / #1540)
+                y[i] = __ushort_as_half(__half_as_ushort(b->d) & 0x8000u);
+                continue;
+            }
+            y[i] = cvt<__half>(d * (float) (code - 1));
+        }
+    }
+}
+
+// ---- the fused IQ prompt GEMM (STRATA_PF_TQ_GEMM's IQ arm): the same 64x64 tile, 4 waves and accumulation order as
+// wmma_gemm.cu's gemm_wmma_grouped_tq_4w, with each panel decoded from the expert's packed blocks by the dequantizers
+// above.  Here (not in wmma_gemm.cu) because a __device__ function in another TU needs relocatable device code, and
+// the build does not use it; the launcher is a host function, which links normally.
+#if defined(__HIPCC__)
+namespace iq_wmma {
+using v8f32 = float __attribute__((ext_vector_type(8)));
+using v16h = _Float16 __attribute__((ext_vector_type(16)));
+__device__ __forceinline__ v8f32 mma(v16h a, v16h b, v8f32 c) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#else
+    (void) a; (void) b; (void) c;
+    __builtin_trap();   // the runtime gate (prefill / strata_wmma_tq_supported) never launches it elsewhere
+#endif
+}
+constexpr int kGroupMax = 32;   // = wmma_gemm.h's STRATA_WMMA_GROUP_MAX (the caller enforces it too)
+struct GroupRows { int32_t off[kGroupMax], ne[kGroupMax]; };
+struct GroupBlobs { const uint8_t* p[kGroupMax]; };
+
+// PANEL: 256 values for IQ2_S / IQ3_XXS / IQ4_XS (one superblock), 128 for IQ4_NL (4 blocks) / Q2_0 (2 blocks).
+template <int TY, bool GU, int PANEL>
+__global__ void __launch_bounds__(128) fused_iq_kernel(
+    GroupBlobs blobs, int64_t gate_off, int64_t up_off, int64_t down_off, GroupRows rows,
+    const uint16_t* __restrict__ X_base, float* __restrict__ Y_base, int32_t m_tiles, int64_t N, int64_t K,
+    int64_t ldy, int64_t row_bytes, float beta) {
+    const int l = (int) blockIdx.z;
+    const int64_t T = (int64_t) rows.ne[l];
+    if (T <= 0) return;
+    const uint8_t* __restrict__ B = blobs.p[l];
+    const uint16_t* __restrict__ X = X_base + (int64_t) rows.off[l] * K;
+    float* __restrict__ Y = Y_base + (int64_t) rows.off[l] * ldy;
+
+    const int m_tile = (int) ((uint32_t) blockIdx.x % (uint32_t) m_tiles) * 64;
+    const int n_tile = (int) ((uint32_t) blockIdx.x / (uint32_t) m_tiles) * 64;
+    if (m_tile >= T || n_tile >= N) return;
+
+    const int tid = threadIdx.x;   // 0..127
+    const int wave_id = tid >> 5;
+    const int lane = tid & 31;
+    const int lane_lo = lane & 15;
+    const int lane_hi = lane >> 4;
+
+    v8f32 c_acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8f32 c_acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8f32 c_acc2 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8f32 c_acc3 = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    constexpr int PSTRIDE = PANEL + 8;
+    __shared__ _Float16 b_lds[64][PSTRIDE];
+
+    auto role_of = [&](int j, int64_t& role_off, int64_t& src_row) {
+        if constexpr (GU) {   // the ring's interleaved gate/up rows: 2r = gate, 2r + 1 = up
+            role_off = (j & 1) ? up_off : gate_off;
+            src_row = j >> 1;
+        } else {
+            role_off = down_off;
+            src_row = j;
+        }
+    };
+
+    auto decode_panel = [&](int p) {
+        if constexpr (PANEL == 256) {
+            // a full warp a row through the shipped superblock dequantizer (dq_dispatch); 4 waves x 16 passes
+            for (int pass = 0; pass < 16; ++pass) {
+                const int row = pass * 4 + wave_id;
+                const int j = n_tile + row;
+                if (j < N) {
+                    int64_t role_off = 0, src_row = 0;
+                    role_of(j, role_off, src_row);
+                    iq_panel256_h16(TY, B + role_off + src_row * row_bytes, p, &b_lds[row][0], lane);
+                } else {
+                    #pragma unroll
+                    for (int i = 0; i < PANEL / 32; ++i) b_lds[row][lane + 32 * i] = __ushort_as_half(0);
+                }
+            }
+        } else {
+            // 2 threads a row, a 64-value half each (IQ4_NL: 2 blocks; Q2_0: 1 block); 128 threads = 64 rows
+            const int row = tid >> 1, sub = tid & 1;
+            const int j = n_tile + row;
+            if (j < N) {
+                int64_t role_off = 0, src_row = 0;
+                role_of(j, role_off, src_row);
+                iq_panel128_h16(TY, B + role_off + src_row * row_bytes, (int64_t) p * PANEL,
+                                &b_lds[row][0] + sub * 64, sub);
+            } else {
+                for (int i = sub * 64; i < sub * 64 + 64; ++i) b_lds[row][i] = __ushort_as_half(0);
+            }
+        }
+    };
+
+    const int m_row = m_tile + wave_id * 16 + lane_lo;
+    const int panels = (int) (K / PANEL);
+    for (int p = 0; p < panels; ++p) {
+        decode_panel(p);
+        __syncthreads();
+        const int64_t xk = (int64_t) p * PANEL;
+        for (int kt = 0; kt < PANEL; kt += 16) {
+            v16h a_frag;
+            if (m_row < T) {
+                __builtin_memcpy(&a_frag, X + (int64_t) m_row * K + xk + kt, sizeof(v16h));
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) a_frag[i] = 0;
+            }
+            v16h b_frag0, b_frag1, b_frag2, b_frag3;
+            __builtin_memcpy(&b_frag0, &b_lds[0 + lane_lo][kt], sizeof(v16h));
+            __builtin_memcpy(&b_frag1, &b_lds[16 + lane_lo][kt], sizeof(v16h));
+            __builtin_memcpy(&b_frag2, &b_lds[32 + lane_lo][kt], sizeof(v16h));
+            __builtin_memcpy(&b_frag3, &b_lds[48 + lane_lo][kt], sizeof(v16h));
+            c_acc0 = mma(a_frag, b_frag0, c_acc0);
+            c_acc1 = mma(a_frag, b_frag1, c_acc1);
+            c_acc2 = mma(a_frag, b_frag2, c_acc2);
+            c_acc3 = mma(a_frag, b_frag3, c_acc3);
+        }
+        __syncthreads();   // the next panel overwrites b_lds
+    }
+
+    const int m_tile_wave = m_tile + wave_id * 16;
+    auto store_acc = [&](const v8f32& acc, int n_base) {
+        const int out_n = n_base + lane_lo;
+        if (out_n < N) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int out_m = m_tile_wave + 2 * i + lane_hi;
+                if (out_m < T) {
+                    float* dst = Y + (int64_t) out_m * ldy + out_n;
+                    if (beta == 0.0f) {
+                        *dst = acc[i];
+                    } else {
+                        *dst = beta * (*dst) + acc[i];
+                    }
+                }
+            }
+        }
+    };
+    store_acc(c_acc0, n_tile + 0);
+    store_acc(c_acc1, n_tile + 16);
+    store_acc(c_acc2, n_tile + 32);
+    store_acc(c_acc3, n_tile + 48);
+}
+
+template <int TY, bool GU>
+inline bool launch(const GroupBlobs& blobs, int64_t gate_off, int64_t up_off, int64_t down_off, const GroupRows& rows,
+                   const uint16_t* X, float* Y, int32_t m_tiles, int64_t N, int64_t K, int64_t ldy,
+                   int64_t row_bytes, float beta, int count, hipStream_t s) {
+    constexpr int PANEL = (TY == 20 || TY == 42) ? 128 : 256;
+    if (K % PANEL != 0) return false;
+    const int64_t n_tiles = N / 64;
+    dim3 block(128);
+    dim3 grid((uint32_t) (n_tiles * m_tiles), 1, (uint32_t) count);
+    fused_iq_kernel<TY, GU, PANEL><<<grid, block, 0, s>>>(blobs, gate_off, up_off, down_off, rows, X, Y, m_tiles, N, K,
+                                                          ldy, row_bytes, beta);
+    return true;
+}
+}  // namespace iq_wmma
+#endif  // __HIPCC__
+
+}  // namespace
+
+// The launcher is the one externally visible symbol (a host function): wmma_gemm.cu's dispatch calls it, and
+// __device__ functions do not link across TUs without relocatable device code.
+bool iq_wmma_grouped(const uint8_t* const* blob, int type, int64_t gate_off, int64_t up_off, int64_t down_off,
+                     const uint16_t* X_base, float* Y_base, const int32_t* off, const int32_t* ne, int count,
+                     int64_t N, int64_t K, int64_t ldy, float beta, bool gu, void* stream) {
+#if defined(__HIPCC__)
+    using namespace iq_wmma;
+    if (!blob || !X_base || !Y_base || !off || !ne) return false;
+    if (count < 1 || count > kGroupMax) return false;
+    if (N <= 0 || K <= 0 || N % 64 != 0) return false;
+    if (beta != 0.0f && beta != 1.0f) return false;
+    if (ldy <= 0) ldy = N;
+    if (ldy < N) return false;
+    const int64_t row_bytes = (int64_t) iq_row_bytes(type, K);
+    if (row_bytes <= 0) return false;
+    GroupRows rows{};
+    int32_t m_tiles = 0;
+    for (int i = 0; i < count; ++i) {
+        if (off[i] < 0 || ne[i] < 0) return false;
+        rows.off[i] = off[i];
+        rows.ne[i] = ne[i];
+        const int32_t mt = (int32_t) ((ne[i] + 63) / 64);
+        if (mt > m_tiles) m_tiles = mt;
+    }
+    if (m_tiles <= 0) return false;
+    if ((int64_t) (N / 64) * m_tiles > 0x7fffffffll) return false;
+    GroupBlobs blobs{};
+    for (int i = 0; i < count; ++i) blobs.p[i] = blob[i];
+    hipStream_t s = static_cast<hipStream_t>(stream);
+    if (gu) {
+        switch (type) {
+            case 18: return launch<18, true>(blobs, gate_off, up_off, down_off, rows, X_base, Y_base, m_tiles, N, K,
+                                             ldy, row_bytes, beta, count, s) && hipGetLastError() == hipSuccess;
+            case 22: return launch<22, true>(blobs, gate_off, up_off, down_off, rows, X_base, Y_base, m_tiles, N, K,
+                                             ldy, row_bytes, beta, count, s) && hipGetLastError() == hipSuccess;
+            case 23: return launch<23, true>(blobs, gate_off, up_off, down_off, rows, X_base, Y_base, m_tiles, N, K,
+                                             ldy, row_bytes, beta, count, s) && hipGetLastError() == hipSuccess;
+            case 20: case 42: {
+                if (K % 128 != 0) return false;
+                const bool ok = type == 20
+                    ? launch<20, true>(blobs, gate_off, up_off, down_off, rows, X_base, Y_base, m_tiles, N, K, ldy,
+                                       row_bytes, beta, count, s)
+                    : launch<42, true>(blobs, gate_off, up_off, down_off, rows, X_base, Y_base, m_tiles, N, K, ldy,
+                                       row_bytes, beta, count, s);
+                return ok && hipGetLastError() == hipSuccess;
+            }
+            default: return false;
+        }
+    }
+    switch (type) {
+        case 20: case 42: {
+            if (K % 128 != 0) return false;
+            const bool ok = type == 20
+                ? launch<20, false>(blobs, gate_off, up_off, down_off, rows, X_base, Y_base, m_tiles, N, K, ldy,
+                                    row_bytes, beta, count, s)
+                : launch<42, false>(blobs, gate_off, up_off, down_off, rows, X_base, Y_base, m_tiles, N, K, ldy,
+                                    row_bytes, beta, count, s);
+            return ok && hipGetLastError() == hipSuccess;
+        }
+        case 18: case 22: case 23:
+            // a superblock-panel type on the down product only fits K = n_ff when that is a multiple of 256
+            return false;
+        default: return false;
+    }
+#else
+    (void) blob; (void) type; (void) gate_off; (void) up_off; (void) down_off; (void) X_base; (void) Y_base;
+    (void) off; (void) ne; (void) count; (void) N; (void) K; (void) ldy; (void) beta; (void) gu; (void) stream;
+    return false;   // the fused IQ GEMM is a gfx11 HIP kernel
+#endif
+}
+
+namespace {
 
 // flat: superblock i -> y + 256 i
 template<typename dst_t>

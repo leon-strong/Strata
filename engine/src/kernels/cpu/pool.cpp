@@ -1660,8 +1660,29 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
             if (diag_pool_on()) ++dg_batches_;
             continue;
         }
+        const int threads = n_ + (host_works_ ? 1 : 0);
+        // The task count follows the phase's work, not a fixed multiple of the worker count.  A verify
+        // window's phases hold only a couple of experts (1.19 per layer on Gyro-M), so 3 x threads tasks
+        // over ~760 rows left every task with a few microseconds of dot products against tens of
+        // microseconds of dispatch, task grabbing and the phase barrier - that overhead, not the
+        // arithmetic, was the whole of Gyro-M's decode deficit (measured 2026-10-03: 46 ms of the
+        // 70 ms window in the pool call, and the pool share is what the GPU's waitCPU waits on).
+        // STRATA_POOL_MT_WEIGHTS sets the floor of weights per task (250 k by default), and the count
+        // still cannot exceed 3 x threads so a prefill's many experts keep all workers busy.
+        static const int64_t mt_weights = [] {
+            const char* e = std::getenv("STRATA_POOL_MT_WEIGHTS");
+            const int64_t v = e != nullptr ? std::atoll(e) : 250000;
+            return v > 0 ? v : 250000;
+        }();
+        const int64_t phase_weights = (int64_t) nb * (int64_t) f.n_ff * (int64_t) f.n_embd;
         mrows_ = (int64_t) nb * f.n_ff;
-        mtasks_ = static_slices_ ? n_ : numa_n_ > 0 ? numa_plan_phase((int) f.n_ff, nb) : phase_tasks(mrows_);
+        // The NUMA split owns the task plan when it is on (per-node slices); otherwise the count follows the
+        // phase's work (STRATA_POOL_MT_WEIGHTS, 250 k weights per task) instead of a fixed multiple of the
+        // worker count, and STRATA_POOL_TASKS (upstream's tasks_) still overrides it when set.
+        mtasks_ = static_slices_ ? n_ : numa_n_ > 0 ? numa_plan_phase((int) f.n_ff, nb)
+                                 : (tasks_ != 0 ? phase_tasks(mrows_)
+                                                : (int) (std::min)((int64_t) (3 * threads),
+                                                                   (std::max)((int64_t) 1, phase_weights / mt_weights)));
         const auto a = std::chrono::steady_clock::now();
         run_phase(5, mtasks_, static_slices_);
         const auto b = std::chrono::steady_clock::now();

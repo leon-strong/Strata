@@ -372,6 +372,12 @@ macro(strata_cpu_native_experts)
   if(TARGET ggml-base)
     target_link_libraries(strata_kernels_cpu PUBLIC ggml-cpu ggml-base)
   endif()
+  # src/core/weights.cpp (strata_core) calls ggml's OWN quantizer for the STRATA_DENSE_IQ4 pack requant
+  # (strata/core/requant.hpp), so strata_core needs ggml-base's headers and archive.  Guarded because
+  # strata_core exists only in a build with a GPU backend.
+  if(TARGET strata_core AND TARGET ggml-base)
+    target_link_libraries(strata_core PUBLIC ggml-base)
+  endif()
   target_compile_definitions(strata_kernels_cpu PUBLIC STRATA_NATIVE_EXPERTS=1)
   if(STRATA_OWN_CPU_QUANT)
     target_link_libraries(strata_kernels_cpu PUBLIC strata_quant)
@@ -528,6 +534,8 @@ if(STRATA_BUILD_TESTS)
     add_executable(native_hadamard_test src/kernels/cpu/native_hadamard_test.cpp)
     target_link_libraries(native_hadamard_test PRIVATE strata_kernels_cpu strata_artifact)
     add_test(NAME native_hadamard_test COMMAND native_hadamard_test)
+    # 77: the synthetic trellis cases need a ggml with types 144-146 (the fork); an upstream-ggml build runs the
+    # FWHT check and skips the rest
     set_tests_properties(native_hadamard_test PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
     # the CPU trellis kernels (tq_cpu.hpp): AVX2 / AVX-512 vs the scalar kernel bit for bit, vs ggml-cpu's vec_dot
     # and to_float, plain and with the Hadamard rotation; `tq_cpu_parity --bench` is the micro-benchmark
@@ -535,6 +543,7 @@ if(STRATA_BUILD_TESTS)
     target_link_libraries(tq_cpu_parity PRIVATE strata_kernels_cpu)
     add_test(NAME tq_cpu_parity COMMAND tq_cpu_parity)
     add_test(NAME tq_cpu_parity_avx2 COMMAND ${CMAKE_COMMAND} -E env STRATA_FORCE_AVX2=1 $<TARGET_FILE:tq_cpu_parity>)
+    # 77: its references are ggml-cpu's trellis vec_dot / to_float, which an upstream ggml does not have
     set_tests_properties(tq_cpu_parity tq_cpu_parity_avx2 PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
     # Gyro-L's pair trellis (types 147-149) and the older trellis rows on synthetic blocks, no ggml and no model: the scalar
     # kernel against a bit-by-bit reference, every ISA bit for bit equal to scalar, the type predicates unchanged

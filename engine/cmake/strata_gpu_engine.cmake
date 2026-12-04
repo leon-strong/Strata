@@ -21,7 +21,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(strata_core PUBLIC strata_plan strata_warnings ${_strata_gpu_runtime_target} ${CMAKE_DL_LIBS})
 
   add_executable(strata-device src/core/device_main.cpp)
-  target_link_libraries(strata-device PRIVATE strata_core)
+  # pinned.cu (in strata_core) calls strata::kernels::cpu::expert_layout(); 0.2.20 forgot this link (#0435d6950 did the
+  # same for strata_split_df2).  Without it the HIP link fails with an undefined symbol.
+  target_link_libraries(strata-device PRIVATE strata_core strata_kernels_cpu)
 
   # strata_core (src/core/pinned.cu, STRATA_NUMA_ARENA since ad4c565e8) calls kernels::cpu::expert_layout(), which is in strata_kernels_cpu:
   # the programs below that pull pinned.cu.o out of the static library need it on the link line (they failed to link otherwise).
@@ -237,11 +239,28 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if((STRATA_BUILD_TESTS OR STRATA_PARITY_PROMPT_ATTN) AND STRATA_ENABLE_HIP)
     add_executable(qsa_select_bench src/kernels/qsa_select_bench.cpp)
     set_source_files_properties(src/kernels/qsa_select_bench.cpp PROPERTIES LANGUAGE HIP)
-    target_link_libraries(qsa_select_bench PRIVATE strata_kernels strata_hip_runtime)
+    target_link_libraries(qsa_select_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    if(STRATA_ROCWMMA_INCLUDE_DIR)
+      target_include_directories(qsa_select_bench PRIVATE ${STRATA_ROCWMMA_INCLUDE_DIR})
+    endif()
     add_test(NAME qsa_select_bench COMMAND qsa_select_bench 32768 256 3 262144)
+    add_test(NAME qsa_select_bench_wmma COMMAND qsa_select_bench 32768 256 3 262144)   # the WMMA scorer arm (opt-in)
+    set_tests_properties(qsa_select_bench_wmma PROPERTIES ENVIRONMENT "STRATA_SELECT_WMMA=1")
     # the FP32 tiled scorer (STRATA_SELECT_SIMT=1) on HIP: FP64 gate and selections against the warp kernel at 131K
     add_test(NAME qsa_select_bench_fp32_tiled COMMAND qsa_select_bench 131072 256 3 262144)
     set_tests_properties(qsa_select_bench_fp32_tiled PROPERTIES ENVIRONMENT "STRATA_SELECT_SIMT=1")
+  endif()
+  # The AMD tensor-core block scores (ROCWMMA, opt-in) against the FP64 oracle and the warp order's exact
+  # host model (PORTING.md 18).  HIP + rocWMMA only: it tests an arm that exists nowhere else.
+  if(STRATA_ENABLE_HIP AND (STRATA_BUILD_TESTS OR STRATA_PARITY_QSA_SELECT_WMMA))
+    add_executable(qsa_select_wmma_parity src/kernels/qsa_select_wmma_parity.cpp)
+    set_source_files_properties(src/kernels/qsa_select_wmma_parity.cpp PROPERTIES LANGUAGE HIP)
+    target_link_libraries(qsa_select_wmma_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    if(STRATA_ROCWMMA_INCLUDE_DIR)
+      target_include_directories(qsa_select_wmma_parity PRIVATE ${STRATA_ROCWMMA_INCLUDE_DIR})
+    endif()
+    add_test(NAME qsa_select_wmma_parity COMMAND qsa_select_wmma_parity)
+    set_tests_properties(qsa_select_wmma_parity PROPERTIES SKIP_RETURN_CODE 77)
   endif()
   # the same on CUDA: the tensor-core scorer (sm_80+) or the FP32 tiled one (below sm_80, and forced on any card by
   # STRATA_QSA_WARP=1 in the second test) against the warp kernel and FP64, at 32K and 131K
@@ -260,6 +279,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
   # plan v0.3 P6: the GGUF block layouts and codebook grids for the i-quant formats (third_party/ggml/ggml-common.h forwards to include/strata/quant/strata-quant-common.h)
   target_include_directories(strata_kernels PRIVATE third_party/ggml)
+  if(STRATA_ROCWMMA_INCLUDE_DIR)
+    target_include_directories(strata_kernels PRIVATE ${STRATA_ROCWMMA_INCLUDE_DIR})
+  endif()
   # Match the pinned llama.cpp CUDA arithmetic contract for this adapter only.
   if(STRATA_ENABLE_CUDA)
     set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu
@@ -278,8 +300,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_HIP_GFX906}>,,--use_fast_math>")
   elseif(STRATA_ENABLE_HIP)
     # Keep Q8_K's multiply and magic-bias rounding as separate FP32 operations on HIP; contraction to an
-    # FMA changes tie results. The embedding gather also relies on separately rounded operations.
+    # FMA changes tie results. The embedding gather also relies on separately rounded operations. qsa.cu and
+    # s2_expert_grouped.cu use __fadd_rn/__fmul_rn to pin each rounding step (CUDA intrinsics nvcc cannot
+    # contract); HIP lowers them to plain ops, so contraction must be disabled there too.
     set_source_files_properties(src/kernels/cuda/elementwise.cu src/kernels/cuda/quantize_act.cu
+      src/kernels/cuda/qsa.cu src/kernels/cuda/s2_expert_grouped.cu
       PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
   endif()
 
@@ -489,6 +514,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(STRATA_ENABLE_HIP)
     # #313: the RDNA3 WMMA GEMMs include hip_runtime.h: AMD builds only (a CUDA build never sees this file)
     target_sources(strata_prefill PRIVATE src/prefill/wmma_gemm.cu)
+    # STRATA_PF_TQ_GEMM: the fused trellis expert GEMM decodes ggml 144-146 blocks (third_party/ggml's structs and
+    # codebook) through src/kernels/cuda/tq_dequant.cuh, the dequantizer's own code
+    target_include_directories(strata_prefill PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
   endif()
   target_include_directories(strata_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata_prefill PUBLIC strata_engine ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
@@ -685,6 +713,20 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME hip_prefill_wmma_gemm_parity COMMAND hip_prefill_wmma_gemm_parity)
     set_tests_properties(hip_prefill_wmma_gemm_parity PROPERTIES SKIP_RETURN_CODE 77)   # no matrix cores: skipped
     list(APPEND _strata_hip_tests hip_prefill_wmma_gemm_parity)
+    # STRATA_PF_TQ_GEMM: the fused trellis expert GEMM against the dequantize-then-GEMM arm, bitwise (exit 77 off gfx11)
+    add_executable(hip_prefill_tq_gemm_parity tests/hip/prefill_tq_gemm_parity.cpp)
+    target_include_directories(hip_prefill_tq_gemm_parity PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
+    target_link_libraries(hip_prefill_tq_gemm_parity PRIVATE strata_prefill strata_kernels strata_hip_runtime)
+    add_test(NAME hip_prefill_tq_gemm_parity COMMAND hip_prefill_tq_gemm_parity)
+    set_tests_properties(hip_prefill_tq_gemm_parity PROPERTIES SKIP_RETURN_CODE 77)
+    list(APPEND _strata_hip_tests hip_prefill_tq_gemm_parity)
+    # the same arm for the IQ packs (IQ2_S / IQ3_XXS / IQ4_XS gate+up, IQ4_NL / Q2_0 down), bitwise (exit 77 off gfx11)
+    add_executable(hip_prefill_iq_gemm_parity tests/hip/prefill_iq_gemm_parity.cpp)
+    target_include_directories(hip_prefill_iq_gemm_parity PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
+    target_link_libraries(hip_prefill_iq_gemm_parity PRIVATE strata_prefill strata_kernels strata_hip_runtime)
+    add_test(NAME hip_prefill_iq_gemm_parity COMMAND hip_prefill_iq_gemm_parity)
+    set_tests_properties(hip_prefill_iq_gemm_parity PROPERTIES SKIP_RETURN_CODE 77)
+    list(APPEND _strata_hip_tests hip_prefill_iq_gemm_parity)
     # S (STRATA_HCD_EXACT): the exact HC down kernel against hipBLASLt solution 1176 / 1177 (needs STRATA_HIPBLASLT_TUNING; exit 77 else)
     add_executable(hip_prefill_hcd_exact_parity tests/hip/prefill_hcd_exact_parity.cpp)
     target_link_libraries(hip_prefill_hcd_exact_parity PRIVATE strata_prefill strata_hip_runtime)
@@ -712,7 +754,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(hip_prompt_attn_wmma src/kernels/qsa_prompt_attn_parity.cpp)
     target_link_libraries(hip_prompt_attn_wmma PRIVATE strata_kernels strata_hip_runtime)
     add_test(NAME hip_prompt_attn_wmma COMMAND hip_prompt_attn_wmma 32768 2048 3)
-    set_tests_properties(hip_prompt_attn_wmma PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
+    set_tests_properties(hip_prompt_attn_wmma PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77
+                         ENVIRONMENT "STRATA_PA_WMMA_GFX11=1")
     list(APPEND _strata_hip_tests hip_prompt_attn_wmma)
     if(STRATA_HIPBLASLT_AVAILABLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/prefill_hipblaslt_gemm.cpp")
       add_executable(hip_prefill_hipblaslt_gemm tests/hip/prefill_hipblaslt_gemm.cpp)

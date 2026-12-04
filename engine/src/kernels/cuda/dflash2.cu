@@ -1768,14 +1768,28 @@ void df2_attention_variant(int v) { g_attn_variant = v; }
 // warp a row with unroll 1 (31) is 2x faster on the 256 and 640 row matrices (akp / mkp 12.1 -> 6.3 us, selector 11.1 -> 5.2); all bitwise the same results.
 static int df2_q4_auto(int rows) {
 #if defined(STRATA_USE_HIP)
-    static strata::core::PerDeviceFlag<> rdna34_dev;   // per card (#4431): RDNA3 (gfx1100..gfx1151) + RDNA4 (gfx12) Wave32 tuning
+    static strata::core::PerDeviceFlag<> gfx12_dev, rdna3_dev, rdna34_dev;   // per card (#4431)
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) (void) cudaGetLastError();
-    const bool rdna34 = rdna34_dev.get(dev, [](int d) {
-        cudaDeviceProp p;
-        return cudaGetDeviceProperties(&p, d) == cudaSuccess &&
-               (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) || strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName));
+    cudaDeviceProp p;
+    if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return 17;
+    const char * g = p.gcnArchName;
+    const bool gfx12 = gfx12_dev.get(dev, [g](int) { return strata::kernels::gfx_arch_is_gfx12(g); });
+    const bool rdna3 = rdna3_dev.get(dev, [g](int) {
+        return strata::kernels::gfx_arch_is(g, "gfx1100") || strata::kernels::gfx_arch_is(g, "gfx1101") ||
+               strata::kernels::gfx_arch_is(g, "gfx1102") || strata::kernels::gfx_arch_is(g, "gfx1103");
     });
+    const bool rdna34 = rdna34_dev.get(dev, [g](int) { return strata::kernels::gfx_arch_is_gfx12(g) || strata::kernels::gfx_arch_is_gfx11_wmma(g);
+    });
+    if (gfx12) return rows <= 640 ? 31 : 26;
+    // RDNA3 (gfx1100-1103): measured with `dflash2_gemm_bench 150 q4` on an RX 7900 XTX (gfx1100), two runs averaged.
+    if (rdna3) {
+        if (rows <= 320) return 39;     // sel 2560->256:   7.2 us (v17 16.3)
+        if (rows <= 1024) return 44;    // akp 2560->640:   7.4     (24.8)
+        if (rows <= 2048) return 39;    // kv 2560->1024x2: 11.7    (24.9)
+        if (rows <= 4096) return 31;    // down/o/fc 2560:  116.4   (193.2)
+        return 40;                      // qkv 6144 29.2, gate+up 15360 58.4 (34.5 / 88.0)
+    }
     if (rdna34) return rows <= 640 ? 31 : 26;
 #endif
     (void) rows;

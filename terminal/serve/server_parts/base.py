@@ -237,6 +237,17 @@ class ContextOverflow(ValueError):
             return f"prompt is too long: {self.prompt} tokens > {self.context - CTX_SLACK - 1} maximum; {self}"
         return f"input length and `max_tokens` exceed context limit: {self.prompt} + {self.max_new} > {self.context - CTX_SLACK}; {self}"
 
+# Standard discovery endpoints (/v1/models, /props, /slots) report the context minus this much. Clients compute
+# their max-token budget from the advertised number with their OWN tokenizer, whose count runs short of the
+# server's (chat template, tool schemas), so an "exactly what is left" request overshoots and is rejected
+# (observed: omp's llama.cpp provider, 86 tokens short on a 7,975-token prompt). The margin absorbs that error;
+# the engine's real limit and the answer length are unchanged.
+ADVERTISED_SLACK = 1024
+
+
+def advertised_context(max_context: int) -> int:
+    return max(0, max_context - ADVERTISED_SLACK)
+
 
 # The live tok/s is a rate over a window, not a mean since the first token: a mean reads ~1/elapsed at the first
 # token (the Monitor showed five-digit numbers) and then undershoots for the first second of every answer.

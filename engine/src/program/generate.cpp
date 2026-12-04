@@ -2272,13 +2272,21 @@ static void uma_refuse_chunk_if_full(int64_t chunk, bool borrows, double cache_g
 #endif
 }
 
-/// STRATA_TRACE=1: the VRAM left at a step of the startup (finds what fills the card after the cache is sized)
+/// STRATA_TRACE=1: the VRAM left, and the ms spent, at a step of the startup (finds what fills the card after the
+/// cache is sized - and, on a 92 GB model + 33 GB pack, where a start's minutes go).
 void mem_mark(const char* where) {
     static const char* const env = std::getenv("STRATA_TRACE");
     if (env == nullptr) return;
+    static const auto start = std::chrono::steady_clock::now();   // the first mark: the load's own start
+    static auto prev = start;
+    const auto now = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(now - prev).count();
+    const double tot = std::chrono::duration<double, std::milli>(now - start).count();
+    prev = now;
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-    std::fprintf(stderr, "strata trace: %lld MiB free after %s\n", (long long) (free_b >> 20), where);
+    std::fprintf(stderr, "strata trace: %lld MiB free after %s (+%.0f ms, %.0f ms from the first mark)\n",
+                 (long long) (free_b >> 20), where, ms, tot);
     // STRATA_TRACE=2: also wait for the device here and name the first step after which it reports an error.  A
     // "sticky" failure (#2013: unspecified launch failure surfacing in a later, unrelated call) is then pinned to
     // the step that ran the faulting work.  Only a diagnostic: it adds a synchronisation per mark.
@@ -5293,6 +5301,16 @@ int main(int argc, char** argv) {
             o.lookup_max_t = fix.lookup_max_t;
         }
     }
+    // --draft dflash2: the drafter's block is Dflash2Drafter::kRows rows, and the rows a window commits are what the next
+    // draft call is handed (draft_launch refuses n_new > kRows: "dflash2: draft rows out of range" ends the engine).  The
+    // flag's own default answers 0 for a DFlash2 start (LookupDefaultIn::dflash2); an explicit --lookup-max-t is capped
+    // here, because a lookup window wider than kRows commits more rows than it can draft after.
+    if (o.draft == "dflash2" && o.lookup_max_t > (int) strata::core::Dflash2Drafter::kRows) {
+        std::fprintf(stderr, "strata generate: --draft dflash2: --lookup-max-t %d stops at %d (the drafter's block rows; a wider "
+                             "lookup window commits more rows than it can draft after)\n",
+                     o.lookup_max_t, (int) strata::core::Dflash2Drafter::kRows);
+        o.lookup_max_t = (int) strata::core::Dflash2Drafter::kRows;
+    }
 #ifdef STRATA_WITH_LOOP
     // --loop-adapter: the batched GDN commit is off (each extra pass replays its own states), so a window cannot be wider than
     // kVerifyMaxT rows: the 12-token lookup default is clamped instead of ending the engine on the first request.
@@ -5935,6 +5953,7 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "strata generate: reading the model's geometry from %s: %s\n",
                              o.native_preset.c_str(), e.what());
@@ -12524,9 +12543,16 @@ int main(int argc, char** argv) {
         }
         // #669 / #765: a big chunk lends many cache slots to the prompt path, and each lent slot's expert is read back
         // from the SSD whenever the RAM could not keep its copy (31 GB: auto:32768 read prompts ~3x slower than auto).
-        // Said, never capped: --prefill is the user's, and with the RAM for them it is the faster one (+21-35%).
+        // --prefill is the user's, and with the RAM for them it is the faster one (+21-35%).
         // #1683: with a RAM budget the lend region is kept after the ranked experts, as far as the budget reaches, so
         // the advice there is a larger budget, not a smaller chunk (the budget used to keep none of it whatever the chunk)
+        // 2026-10-26: ADVISED -> ENFORCED.  This used to be a warning only, so whether a boot landed in the 2.3-2.8x
+        // pack-read regime depended on how much RAM happened to be free at start: the same config picked a 16384 or a
+        // 32768 chunk depending on the expert cache (>= 10,463 slots) and could not cover the 32k loan (10,335 slots
+        // lent, 8,509-8,625 in the RAM copy).  Measured on this box 2026-10-13: a 51,062-token prompt read at 554-665
+        // tok/s against 1,475-1,526 covered, and an edit re-read 18,295 tokens against 1,911.  The coverage numbers
+        // here are EXACT (the complement is pinned by now), so the check is a fact, not an estimate: refuse the boot
+        // and let the operator pick a smaller --prefill.  STRATA_UNCOVERED_LOAN=allow starts anyway (the old shape).
 #if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
         // the loan the prompt path will really take: the region's chunk, or today's when the RAM keeps less than the region
         // of a tail-0 chunk (the serve scan's guard then keeps today's chunk; fit_out_rule.hpp region_holds)
@@ -12536,7 +12562,7 @@ int main(int argc, char** argv) {
         const int64_t warn_chunk = o.prefill_chunk, warn_k = xcache.slots() - lend_from;
 #endif
         if (resident_ok && lend_from >= 0 && (o.prefill_chunk > 8192 || o.resident_budget > 0) && warn_k > 0 &&
-            src.resident_lent_slots() < warn_k)
+            src.resident_lent_slots() < warn_k) {
             std::fprintf(stderr, "strata generate: WARNING: a prompt chunk of %lld tokens lends %lld cache slots to the "
                                  "prompt path, but only %lld of their experts fit in RAM: the others are read from the "
                                  "SSD on every chunk, and prompts can read ~3x slower than with --prefill auto (#669). "
@@ -12568,6 +12594,20 @@ int main(int argc, char** argv) {
                                  (long long) live_slots, (long long) total_pairs, 100.0 * cov,
                                  prev_ev, o.adapt_every, prev_sw, o.adapt_swaps, prev_dc, o.adapt_decay);
             }
+        }
+        const char* uncovered = std::getenv("STRATA_UNCOVERED_LOAN");
+        const bool allowed = uncovered != nullptr && (std::strcmp(uncovered, "allow") == 0 || std::strcmp(uncovered, "1") == 0);
+        if (!allowed) {
+            std::fprintf(stderr, "strata generate: refusing to start: %lld of the prompt path's %lld lent cache slots "
+                                 "have no RAM copy, so every prompt chunk reads those experts from the pack again "
+                                 "(#669/#1389).  Use a smaller --prefill (16384 covers this shape), free RAM, lower "
+                                 "STRATA_RESIDENT_HEADROOM_GIB, or set STRATA_UNCOVERED_LOAN=allow to run it anyway\n",
+                         (long long) (warn_k - src.resident_lent_slots()),
+                         (long long) warn_k);
+            return 1;
+        }
+        std::fprintf(stderr, "strata generate: STRATA_UNCOVERED_LOAN=%s: starting anyway, prompts may read 2.3-2.8x "
+                             "slower\n", uncovered);
         }
         if (resident_ok) {
             // --adapt-async: twice the exchange buffers - the second half bounces the copies in whose source is not
@@ -14124,7 +14164,7 @@ int main(int argc, char** argv) {
         }
 #endif
         const bool draft_on = use_mtp || use_df2;   // some drafter proposes (--draft-fallback none: DFlash2 alone, use_mtp false)
-        if (pipe) mtp.set_source_R(ver.final_R_all());   // the serial decode's rows (the last stage's even verifier)
+        mtp.set_source_R(ver.final_R_all());   // the serial decode's rows (the last stage's even verifier); refreshed every window
         auto free_slot_mtp_rows = [](float* p) { if (p != nullptr) (void) cudaFree(p); };
         std::vector<std::unique_ptr<float, decltype(free_slot_mtp_rows)>> slot_mtp_rows;
         if (batch_mtp && !batch_df2) {
@@ -23379,6 +23419,19 @@ int main(int argc, char** argv) {
             auto draft_df2 = [&](int) -> bool { return false; };
 #endif
             if (df2_trace != nullptr) std::fprintf(df2_trace, "# request prompt %lld df2 %d spec %d\n", (long long) n, req_df2 ? 1 : 0, S_mtp);
+            // the draft-path diagnostics the CLI already had: --spec-oracle (an expected continuation) and
+            // --spec-corrupt (every Nth draft wrong).  Read once, here, so the served path is diagnosable too.
+            std::vector<int64_t> oracle;
+            long long corrupt_counter = 0;
+            if (!o.spec_oracle.empty()) {
+                std::ifstream in(o.spec_oracle);
+                std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                std::string e;
+                if (!in || !parse_i64_list(text.c_str(), oracle, e)) {
+                    std::fprintf(stderr, "strata generate: cannot read --spec-oracle %s\n", o.spec_oracle.c_str());
+                    finish = "error";
+                }
+            }
 #ifdef STRATA_WITH_LOOP
             if (req_la.loaded() && !pl_ran && !cancelled &&
                 !ver.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking, think_before(p), err)) {
@@ -23524,10 +23577,19 @@ int main(int argc, char** argv) {
                 const Clock::time_point round0 = Clock::now();
                 if (p + T > o.max_context) break;
                 window[0] = x;
-                for (int i = 1; i < T_mtp; ++i)
-                    window[(size_t) i] = merged     ? (int32_t) ids[(size_t) (p + i)]
-                                         : from_sfx ? sbuf[(size_t) i - 1]
-                                                    : drafts[(size_t) i - 1];
+                for (int i = 1; i < T_mtp; ++i) {
+                    const size_t at = (size_t) (produced_n - 1 + i);   // the draft's position, as the CLI's fill indexes it
+                    int32_t d = merged     ? (int32_t) ids[(size_t) (p + i)]
+                                : from_sfx ? sbuf[(size_t) i - 1]
+                                           : drafts[(size_t) i - 1];
+                    // --spec-oracle (the exactness test's expected continuation) applies where the MTP does not, as in the CLI
+                    if (!from_sfx && !use_mtp && at < oracle.size()) d = (int32_t) oracle[at];
+                    // --spec-corrupt N: every Nth draft replaced with a wrong token (the verify must reject it and
+                    // the output must not move).  The CLI has had this since it was written; the serve loop did not,
+                    // which is why a served corruption arm used to look like the flag never arrived.
+                    if (o.spec_corrupt > 0 && (++corrupt_counter % o.spec_corrupt) == 0) d = (d + 1) % (int32_t) n_vocab;
+                    window[(size_t) i] = d;
+                }
                 for (int i = 0; i < chain_n; ++i) window[(size_t) (T_mtp + i)] = cbuf[(size_t) i];
                 if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
                 drive.d.layers = 0;

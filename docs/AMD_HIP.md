@@ -302,6 +302,7 @@ them in the server config's `env`, or in the shell.
 | --- | --- | --- | --- |
 | `STRATA_HIP_WMMA` | gfx12; gfx11 on request | gfx12 Linux: on with int8 KV. Windows and gfx11: `=1` | QSA prompt attention on the matrix cores. `=0` off; `=auto` takes it only for batches of `STRATA_HIP_WMMA_MIN_Q` (64) or more queries. Not bitwise: greedy text can differ from about token 50 on. |
 | `STRATA_PF_FUSED` | gfx12 native IQ packs; integrated gfx11 | gfx12 Linux: on for IQ3_S, IQ3_XXS and Q2_0 gate/up. Integrated gfx11 on Linux (Radeon 780M / 760M gfx1103, 890M / 880M gfx1150, Strix Halo gfx1151): on. IQ2 formats on gfx12, discrete gfx11 and Windows (the Strix Halo on Windows has it in its own set): `=1` | Prompt experts on int8 matrix-core kernels instead of MMQ. `=0` keeps MMQ in a build that has it (the release builds of 0.2.16 and later have none: `=0` there runs the prompt experts on the native int8 kernels, #6251); `STRATA_PF_FUSED_NATIVE=0` keeps MMQ with the flag set. Radeon 780M, Q2_0: prompt x1.30 at 2K tokens and x1.13 at 8K, no change at 300 and 1,000 tokens; forced-token KL against the FP16 path (24 prompts of 2,048 tokens, 64 tokens each) 0.0060 against 0.0054 for MMQ (ratio 1.10, 95% CI 0.93 to 1.37). The 890M / 880M and Strix Halo take it by the same rule and were not run. |
+| `STRATA_PF_TQ_GEMM=1` | gfx11, needs `STRATA_PROMPT_BATCHED_GEMM` | Off (our `./start-strata.sh` sets it for Gyro-M) | Prompt experts on the fused trellis GEMM: a type-144/145/146 expert's packed blob is decoded straight into the WMMA tile's LDS panel, so its fp16 weights are never written to or read from memory (2 x 9.83 MB an expert at Gyro-M's geometry). Products bitwise equal to the dequantize-then-GEMM arm, gated on it (`tests/hip/prefill_tq_gemm_parity.cpp`, types 144-146). Measured on the RX 7900 XTX (gfx1100, engine 0.1.52, two passes, a fresh boot per arm, prompt GPU time): 32,795 tokens 20,465/19,717 -> 19,219/19,145 ms (-6.1/-2.9 %), 49,992 tokens 30,003/29,384 -> 28,959/28,587 (-3.5/-2.7 %), 15,948 tokens -2.0..-2.7 %, 476-4,251 inside the box's run-to-run spread; decode unchanged. |
 | `STRATA_SCORES_THREAD` | gfx12, gfx1100 | gfx12: on; gfx1100: `=1` | Exact long-prompt QSA scorer (below). `=0` off. |
 | `STRATA_SELECT_WMMA=1` | gfx12 | Off | Matrix-core block scorer for the QSA top-k; selects slightly differently |
 | `STRATA_HC_Q8` | gfx12, gfx1151 | On | 8-bit hyper-connection weights; `=0` restores the bf16 read ([below](#strix-halo-8-bit-hyper-connection-weights-default-on-gfx1151)) |
@@ -687,6 +688,46 @@ prompts, top-1 the same 24 of 24.
 
 When you calibrate, time a heavy case first: the first case of a fresh `tune_hipblaslt` process times its baseline while the
 clocks are still ramping. The first fresh prompt after a model loads is also not a measurement.
+
+## RDNA3 WMMA kernels for the gfx1100 prefill (opt-in)
+
+gfx11 has matrix instructions (`v_wmma_*`) for fp16 and bf16 that this backend was not using: dense projections
+reached BLAS, and the prompt attention used the ordered FP32 fallback written for CUDA-only QSA matrix
+instructions.  Two native paths are available behind **opt-in** switches, so default output stays exactly what
+hipBLAS produces today:
+
+* `STRATA_WMMA_GEMM=1` - dense GEMM over the RDNA3 WMMA fragment layout (16x16x16, wave32 "doubled" inputs),
+  templated for `_Float16` and `__bfloat16`, dispatched from `Gemm::f16` and `Gemm::bf16` ahead of the BLAS
+  fallback.  `STRATA_WMMA_BF16=0` excludes just the bf16 path.
+* `STRATA_PA_WMMA=1` - the prompt attention itself on WMMA (scores 16x32 in two waves, output four warps over 64
+  dimensions) instead of the emulated scalar path.
+
+Both paths gate themselves at **runtime** on the device's `gcnArchName` (gfx11 prefix): a gfx1201, a mixed-arch
+build or any other device never executes them, whatever was compiled.  The build only supplies the
+`STRATA_WMMA_GFX11` compile definition for gfx11 configurations (see `cmake/hip_backend.cmake`), because the host
+pass of a HIP compile does not define `__gfx1100__` and a compiler-macro guard would silently build the
+returning-false stubs.
+
+Measured on one RX 7900 XTX with a 6-core host over PCIe 4.0 x16 (engine 0.1.30, the documented measured
+configuration, two repetitions per cell, interleaved):
+
+| tier | switch state | prefill (tok/s) | decode (tok/s) |
+| --- | --- | ---: | ---: |
+| 1K | off | 376 / 455 | 35.2 / 45.4 |
+| 1K | GEMM | 471 / 551 | 39.7 / 51.5 |
+| 1K | GEMM + PA | 619 / 471 | 50.1 / 50.3 |
+| 32K | off | 790 / 800 | 57.3 / 55.8 |
+| 32K | GEMM + PA | **1501 / 1484** | 55.1 / 57.1 |
+
+Prefill is the clear win and grows with context (+31 % at the 1K median, +88 % at 32K); decode is unchanged within
+this host's variance.
+
+`tests/hip/prefill_wmma_gemm_parity.cpp` (ctest-registered like the neighbouring `hip_*` tests) covers both entry
+points against a double-precision host reference over 440 shapes x 4 beta/ldy configurations x 2 dtypes, including
+partial tiles, padding columns, end guards and the declined shapes.  Numerical note: the fp16 comparison allows
+4 ULP because the matrix core accumulates in fp32 but rounds toward zero while the reference rounds to nearest -
+every delta observed is <= 1 ULP and toward zero, bf16 compares exactly, and with the switches off the engine's
+output is bit-identical to the hipBLAS path by construction.  `STRATA_WMMA_PARITY_EXACT=1` demands bit equality.
 
 ### rocBLAS table (gfx103x)
 

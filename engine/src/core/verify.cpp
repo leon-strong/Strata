@@ -205,7 +205,9 @@ inline bool g_qdedup() { static const bool on = [] { const char* v = std::getenv
 inline bool g_mmvq_il() { static const bool on = [] { const char* v = std::getenv("STRATA_MMVQ_IL"); return v == nullptr || v[0] != '0'; }(); return on; }
 // STRATA_SELECT_LONG=1 (opt-in): a window graph past select_long_at() cells takes the long-context QSA select
 // (qsa_block_topk_long's multi-CTA top-k through topk_scratch_, qsa_block_scores_long's shuffle-free decode scorer;
-// both compute capability 6.x by default, the same ids and score bits).  Each costs ~6 more kernels a call, which only
+// both compute capability 6.x by default, the same ids and score bits).  On HIP the top-k is the split kernels'
+// (qsa_block_topk_split, the same ids; nicjunjie/Strata-rdna3 c4b18079e's measurement: per-window GPU time
+// 14.64 -> 13.46 ms at 256K on an RX 7900 XTX) and the scorer keeps the warp kernel.  Each costs ~6 more kernels a call, which only
 // a longer context pays back (4x GP100: 0.5 ms a window more at 1K, even at 30K, 4.0-4.7 ms less at 300K), so the
 // verifier keeps a second set of window graphs for it.  Off: no scratch, no second graphs.
 inline bool select_long_on() {
@@ -213,8 +215,8 @@ inline bool select_long_on() {
         const char* v = std::getenv("STRATA_SELECT_LONG");
         if (v == nullptr || v[0] != '1') return false;
         if (strata::kernels::qsa_topk_multi_scratch_ints(1) <= 0) {   // a build without the multi-CTA kernels: no second graphs
-            std::fprintf(stderr, "strata verify: STRATA_SELECT_LONG=1 needs the CUDA build with STRATA_EXPERIMENTAL_SM60; "
-                                 "ignored\n");
+            std::fprintf(stderr, "strata verify: STRATA_SELECT_LONG=1 needs the multi-CTA decode top-k kernels (the CUDA "
+                                 "STRATA_EXPERIMENTAL_SM60 build, or HIP); ignored\n");
             return false;
         }
         return true;

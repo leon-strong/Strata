@@ -14,13 +14,17 @@
 
 namespace strata::prefill {
 
+/// The prompt path's batched expert GEMM (`Gemm::f16_grouped`): the widest group one launch may carry, which is
+/// the size of the kernel's per-group argument table.  A group is one launch over the experts' 64x64 tiles
+/// together, and that is what fills this card at the prompt path's thin per-expert token counts - one expert's
+/// gate/up product is 20 tiles of 128 threads (a fifth of the CUs at n=1280), while eight experts' 160 tiles do.
+constexpr int kMaxGroupExperts = 32;
+
 /// STRATA_F16_RANGE: count what the gfx103x FP16 route converts on this device - the BF16 weights to FP16 (slot 0)
 /// and the FP16 GEMM outputs widened to FP32 (slot 1): the largest |value| and how many were beyond 65504 or not
 /// finite.  gemm_f16_range_read returns them (and resets when asked); false where the route does not exist (CUDA).
 void gemm_set_f16_range(bool on);
 bool gemm_f16_range_read(float max_abs[2], unsigned long long over[2], bool reset);
-
-
 class Gemm {
 public:
     Gemm() = default;
@@ -64,6 +68,24 @@ public:
     /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in
     /// Y's own rows.  Off (default): every call is what it was.  Set by Prefill::init, together with set_act_f16.
     void set_f16_io(bool on) { f16_io_ = on; }
+
+    /// ONE launch for a group of `count` experts, each Y_i[ne_i, N] = X_i[ne_i, K] . W_i[N, K]^T in FP16 -> FP32.
+    /// Expert i's activation rows start at `X_base + off[i]*K`, its weight at `W_base + i*N*K` (the group's weight
+    /// slots contiguous in that order) and its output at `Y_base + off[i]*ldy`.  `off` and `ne` are HOST arrays of
+    /// `count` entries; they are copied into the launch's argument block (they are the same for every block).
+    ///
+    /// Returns TRUE only if the whole group was computed by that one launch.  It returns FALSE - and computes
+    /// nothing - when the batched arm is off or cannot run: STRATA_PROMPT_BATCHED_GEMM unset/0, a device that is not
+    /// gfx11, K not a multiple of 16, `count` outside 2..kMaxGroupExperts, or a null/invalid operand.  The caller
+    /// must then issue its own per-expert f16() calls, which is what the arm does; the GEMM is never run twice.
+    bool f16_grouped(const uint16_t* X_base, const uint16_t* W_base, float* Y_base,
+                     const int32_t* off, const int32_t* ne, int count, int64_t N, int64_t K, int64_t ldy);
+
+    /// The number of experts one f16_grouped launch carries.  STRATA_PROMPT_BATCHED_GEMM=1 selects the batched arm
+    /// (unset or 0 = the per-expert calls, bit-for-bit the path that shipped), STRATA_PROMPT_BATCHED_GEMM_GROUP its
+    /// width, clamped to 2..kMaxGroupExperts (default 8).  0 when the arm is off.  Read once per process; the
+    /// prompt path sizes its dequantized-weight ring from it, so it must be called before the buffers are counted.
+    static int grouped_batch();
 
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);

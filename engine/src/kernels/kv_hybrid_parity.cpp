@@ -325,38 +325,56 @@ int main() {
     // dequantized from its q4_0 blocks to fp16 at gather. Its summation order differs from the old kernel's
     // (accuracy-level, not bitwise - qsa_prompt_attn.hpp says the same of its int8 mode), so: tolerance check
     // against the SAME dequant reference, output un-rotated exactly as prefill.cpp does.
-    {
+    //
+    // Both pool SHAPES the engine hands it, because they differ where it matters: the state's own pools leave
+    // v_q/v_scale null, while the STREAMED path's staging pools alias them onto K's buffers (prefill.cpp
+    // take_stage, layer.cpp's host copy - the q8 appender's idempotent duplicate write) and only v_q4 holds V.
+    // A dispatch test of the form "k_q && v_q && scales -> the int8 mode" therefore matches the aliased shape and
+    // runs mode 1 over q4_0 rows: measured 2026-10-03, with --kv k8v4 streamed, that made Gyro-M TQ2_0 and IQ2_XS
+    // both answer an 8k agent request as if it had no user turn (bench/gyro/pa-comprehension.md).  Refusing the
+    // hybrid pools is correct - the caller then runs the mode-3 kernel - so a refusal passes here; an acceptance
+    // must come out within tolerance of the same reference.
+    auto check_mode3 = [&](const char* shape, const k::QsaAttnPools& p) {
         float* d_at4 = dalloc<float>((size_t) QH * D);
-        const bool took = k::qsa_prompt_attn_batch(d_q, pools, d_ids, d_step, cells, s, d_at4, 1, nullptr);
+        const bool took = k::qsa_prompt_attn_batch(d_q, p, d_ids, d_step, cells, s, d_at4, 1, nullptr);
         if (!took) {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
-            // AMD: the tensor-core prompt path is CUDA-only, so it refuses every pool and the old kernel runs
-            std::printf("[5/5] qsa_prompt_attn mode 3: PASS (refused on HIP - the old kernel runs)\n");
+            // our gfx11 WMMA arm refuses the K8V4 hybrid pools (STRATA_PA_WMMA_GFX11): the caller then runs the
+            // mode-3 kernel, so a refusal passes here; an acceptance is compared below.
+            std::printf("[5/5] qsa_prompt_attn mode 3, %s pools: PASS (refused - the mode-3 kernel runs)\n", shape);
+            return;
 #else
             // a card below compute capability 7.0 (Pascal) never had the tensor-core prompt kernels: the old kernel runs
             int dev5 = 0, major5 = 0;
             cudaGetDevice(&dev5);
             cudaDeviceGetAttribute(&major5, cudaDevAttrComputeCapabilityMajor, dev5);
             if (major5 > 0 && major5 < 7) {
-                std::printf("[5/5] qsa_prompt_attn mode 3: PASS (refused below sm_70 - the old kernel runs)\n");
-            } else {
-                std::printf("[5/5] qsa_prompt_attn mode 3: FAIL (refused the hybrid pools)\n");
-                g_fail = 1;
+                std::printf("[5/5] qsa_prompt_attn mode 3, %s pools: PASS (refused below sm_70 - the old kernel runs)\n", shape);
+                return;
             }
+            std::printf("[5/5] qsa_prompt_attn mode 3, %s pools: FAIL (refused the hybrid pools)\n", shape);
+            g_fail = 1;
+            return;
 #endif
-        } else {
-            k::fwht256_inplace_cuda(d_at4, QH, nullptr);
-            ck(cudaDeviceSynchronize(), "at4 sync");
-            std::vector<float> h_at4((size_t) QH * D);
-            ck(cudaMemcpy(h_at4.data(), d_at4, h_at4.size() * 4, cudaMemcpyDeviceToHost), "at4");
-            double max_p = 0.0;
-            for (size_t i = 0; i < h_at4.size(); ++i)
-                max_p = std::max(max_p, (double) std::fabs(h_at4[i] - ref_deq[i]));
-            const bool pok = max_p < 1e-2;
-            std::printf("[5/5] qsa_prompt_attn mode 3 (tensor cores): %s (vs dequant ref %.2e)\n",
-                        pok ? "PASS" : "FAIL", max_p);
-            if (!pok) g_fail = 1;
         }
+        k::fwht256_inplace_cuda(d_at4, QH, nullptr);
+        ck(cudaDeviceSynchronize(), "at4 sync");
+        std::vector<float> h_at4((size_t) QH * D);
+        ck(cudaMemcpy(h_at4.data(), d_at4, h_at4.size() * 4, cudaMemcpyDeviceToHost), "at4");
+        double max_p = 0.0;
+        for (size_t i = 0; i < h_at4.size(); ++i)
+            max_p = std::max(max_p, (double) std::fabs(h_at4[i] - ref_deq[i]));
+        const bool pok = max_p < 1e-2;
+        std::printf("[5/5] qsa_prompt_attn mode 3, %s pools (tensor cores): %s (vs dequant ref %.2e)\n",
+                    shape, pok ? "PASS" : "FAIL", max_p);
+        if (!pok) g_fail = 1;
+    };
+    check_mode3("state", pools);
+    {
+        k::QsaAttnPools staged = pools;          // the streamed path's shape: v_q/v_scale alias K's buffers
+        staged.v_q = staged.k_q;
+        staged.v_scale = staged.k_scale;
+        check_mode3("streamed/staged (v_q aliases K)", staged);
     }
 
     const bool attn_ok = max_deq < 5e-3;   // fp32 kernel math vs fp64-ish host accumulation

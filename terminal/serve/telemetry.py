@@ -628,6 +628,146 @@ def _dm_link_query():
         return
     _DM_LINK = m
 
+# ------------------------------------------------------------------------------------------------ HIP (AMD)
+class _Hip:
+    """VRAM and the card's name through HIP's own runtime (libamdhip64) - the AMD backend's stand-in for NVML.
+
+    The Monitor's GPU tiles are NVML's (NVIDIA-only), so on the HIP path the GPU name and the "Experts in VRAM"
+    bar (cache / VRAM total) stayed blank.  `hipMemGetInfo` allocates nothing and is safe from the server
+    process while the engine uses the card.  The library is looked up in the run config's `lib_dirs` first (the
+    bundle), then by soname; its dependencies come from the same directory (the bundle's libs carry an $ORIGIN
+    rpath).  `HSA_ENABLE_DXG_DETECTION` is set first for ROCm < 7.13 on WSL (harmless later).  Temperature,
+    power, load and PCIe have no HIP equivalent and stay None.
+    """
+    def __init__(self, index=0, lib_dirs=None):
+        self.lib = self.dev = None
+        os.environ.setdefault("HSA_ENABLE_DXG_DETECTION", "1")
+        names = []
+        for d in (lib_dirs or []):
+            names += [os.path.join(d, "libamdhip64.so"), os.path.join(d, "libamdhip64.so.7")]
+        names += ["libamdhip64.so.7", "libamdhip64.so"]
+        for n in names:
+            try:
+                self.lib = ctypes.CDLL(n)
+                break
+            except OSError:
+                continue
+        if self.lib is None:
+            return
+        try:
+            if self.lib.hipInit(ctypes.c_uint(0)) != 0:
+                self.lib = None
+                return
+            dev = ctypes.c_int()
+            if self.lib.hipDeviceGet(ctypes.byref(dev), ctypes.c_int(index)) != 0:
+                self.lib = None
+                return
+            self.dev = dev
+        except (AttributeError, OSError):
+            self.lib = None
+
+    def ok(self):
+        return self.lib is not None and self.dev is not None
+
+    def name(self):
+        buf = ctypes.create_string_buffer(256)
+        try:
+            if self.lib.hipDeviceGetName(buf, ctypes.c_int(256), self.dev) == 0:
+                return buf.value.decode(errors="replace")
+        except (AttributeError, OSError):
+            pass
+        return None
+
+    def read(self):
+        free, total = ctypes.c_size_t(), ctypes.c_size_t()
+        try:
+            if self.lib.hipMemGetInfo(ctypes.byref(free), ctypes.byref(total)) == 0 and total.value:
+                return {"mem_used": total.value - free.value, "mem_total": total.value}
+        except (AttributeError, OSError):
+            pass
+        return {}
+
+
+# ------------------------------------------------------------------------------------------------ GPU load (Windows counters)
+class _WinGpuLoad:
+    """GPU utilization for WSL from Windows' own performance counters - what Task Manager shows.
+
+    HIP has no load API and amdgpu's `gpu_busy_percent` sysfs does not exist under dxgkrnl, but
+    `\\GPU Engine(*)\\Utilization Percentage` is readable from WSL through typeperf.exe.  One long-lived
+    typeperf samples once a second (a short-lived PowerShell costs ~4 s per call - unusable here); the
+    sampler reads the latest value.  The 3D and Compute engine rows are summed and capped at 100, which is
+    how the card's busy share reads; attribution to Windows-side pids does not matter, the total does.
+    Best effort throughout: a missing typeperf or a parse failure leaves the reading None.
+
+    PDH writes **-1** ("no data") for an engine instance that is gone - the counter list is fixed when typeperf
+    starts, so every engine process that has since exited leaves one behind - and a typeperf that has been up for an
+    hour carries ~41 such columns in every row: summed as values they drove the Monitor's tile to **-33 %**
+    (2026-10-12, the row's real total was +3.4 %).  A field that is not a positive number counts as nothing now, and
+    a row where nothing parses at all is dropped (a fresh reading of 0 % would be a lie).
+    """
+    _COLS = ("engtype_3d", "engtype_compute")
+
+    def __init__(self, exe=None):
+        self.value = None
+        self.stamp = 0.0
+        default = "/mnt/c/Windows/System32/typeperf.exe"
+        self.exe = exe or os.environ.get("STRATA_TYPERF") or (default if os.path.exists(default) else None)
+        if self.exe:
+            threading.Thread(target=self._loop, daemon=True).start()
+
+    def fresh(self):
+        if self.value is not None and time.time() - self.stamp < 5.0:
+            return self.value
+        return None
+
+    @staticmethod
+    def _total(vals, idx):
+        """One typeperf row's 3D+Compute total, or None when none of the matched fields parsed (a header line, or
+        the trailing "Exiting, please wait..."): PDH's -1 sentinel and any unparseable field count as nothing.  The
+        row is split on `","`, so its first and last field still carry a quote."""
+        total, seen = 0.0, 0
+        for i in idx:
+            if i >= len(vals):
+                continue
+            try:
+                v = float(vals[i].strip('"'))
+            except ValueError:
+                continue
+            seen += 1
+            if v > 0:
+                total += v
+        return total if seen else None
+
+    def _loop(self):
+        import subprocess
+        while True:
+            try:
+                p = subprocess.Popen([self.exe, r"\GPU Engine(*)\Utilization Percentage", "-si", "1", "-sc", "86400"],
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+            except OSError:
+                return
+            idx = []
+            try:
+                for line in p.stdout:
+                    line = line.rstrip("\r\n")
+                    if line.startswith('"(PDH-CSV'):
+                        cols = line.split('","')
+                        idx = [i for i, c in enumerate(cols) if any(k in c.lower() for k in self._COLS)]
+                        continue
+                    if not idx:
+                        continue
+                    v = self._total(line.split('","'), idx)
+                    if v is None:
+                        continue
+                    self.value, self.stamp = min(100.0, round(v, 1)), time.time()
+            except (OSError, ValueError):
+                pass
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+            time.sleep(5)                          # a broken pipe (server gone) ends typeperf; respawn with a pause
+
 
 def metal_working_set():
     """The Apple GPU's memory budget in bytes: MTLCreateSystemDefaultDevice's recommendedMaxWorkingSetSize, through
@@ -1414,12 +1554,18 @@ class _Intel:
         return out
 
 
-def gpu_reader(index=0, amd=False):
+def gpu_reader(index=0, amd=False, lib_dirs=None):
     """The card's readings: NVML (NVIDIA), the amdgpu sysfs files with the AMD backend (#301), or IOKit's
     IOAccelerator registry on macOS (Metal backend).  `amd` comes first: no Mac runs the HIP backend, and the
-    tests' AMD trees are read on a Mac too.  On Linux without NVML, an Intel Arc card's sysfs readings (#5353)."""
+    tests' AMD trees are read on a Mac too.  On Linux without NVML, an Intel Arc card's sysfs readings (#5353).  WSL has no amdgpu sysfs
+    (the GPU is reached through /dev/dxg), so the HIP runtime is the fallback there (the run config's `lib_dirs` is where its library is
+    looked up)."""
     if amd:
-        return _Amd(index)
+        g = _Amd(index)
+        if g.ok():
+            return g
+        h = _Hip(index, lib_dirs)
+        return h if h.ok() else g
     if sys.platform == "darwin":
         return _Metal(index)
     nv = _Nvml(index)
@@ -1430,12 +1576,12 @@ def gpu_reader(index=0, amd=False):
     return nv
 
 
-def monitor_reader(index=0, amd=False):
+def monitor_reader(index=0, amd=False, lib_dirs=None):
     """The Monitor's reader (Telemetry): gpu_reader's, except that with the AMD backend on Windows, where the amdgpu sysfs reader
     has nothing to read, the driver's ADL2 (#4884), and on a Mac the Apple Silicon temperature and power when STRATA_MACOS_SENSORS=1
     (AppleSensors: private calls, so only here, never in the server's VRAM checks or the drafter's sizing).  Every other caller keeps
     gpu_reader, so their decisions are unchanged."""
-    g = gpu_reader(index, amd)
+    g = gpu_reader(index, amd, lib_dirs)
     if sys.platform == "darwin" and not amd and hasattr(g, "attach_sensors"):
         sensors = apple_sensors()                    # None unless STRATA_MACOS_SENSORS=1
         if sensors is not None:
@@ -1551,10 +1697,10 @@ def windows_amd_cards(adapters=None) -> list:
     return discrete or cards
 
 
-def free_vram_mib(index=0, amd=False):
+def free_vram_mib(index=0, amd=False, lib_dirs=None):
     """Free VRAM of a card in MiB, or None when it cannot be read.  An integrated Intel GPU (#6448) has no VRAM of its own: its
     free memory is what the system can still give it (_Intel.shared_free), not the size less what the engine's own clients hold."""
-    g = gpu_reader(index, amd)
+    g = gpu_reader(index, amd, lib_dirs)
     if not g.ok():
         return None
     if isinstance(g, _Intel) and g.integrated:
@@ -1705,7 +1851,7 @@ class Telemetry:
     ACTIVE_INTERVAL_S = 1.0
     IDLE_AFTER_S = 15.0
     IDLE_INTERVAL_S = 10.0
-    def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False):
+    def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False, lib_dirs=None):
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
         engine runs on, numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when
         the model is split across several (issue #112) - the gpu_* readings are then their total (memory, power,
@@ -1717,9 +1863,10 @@ class Telemetry:
         self.now: dict = {}
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=HISTORY))
         idx = list(gpu_indices) if gpu_indices and len(gpu_indices) > 1 else [gpu_index]
-        self.gpus = [(i, monitor_reader(i, amd)) for i in idx]
+        self.gpus = [(i, monitor_reader(i, amd, lib_dirs)) for i in idx]
         self.gpus = [(i, g) for i, g in self.gpus if g.ok()] or self.gpus[:1]
         self.gpu = self.gpus[0][1]
+        self.win_gpu = _WinGpuLoad() if amd else None   # WSL: Windows' GPU Engine counters fill gpu_util
         try:
             import psutil  # noqa: F401
             self.ps = sys.modules["psutil"]
@@ -1807,6 +1954,10 @@ class Telemetry:
                              for (i, r), (_, reader) in zip(reads, self.gpus)]
             s.update({f"gpu_{k}": v for k, v in g.items()})
             s["gpu_pcie_bottleneck"] = pcie_bottleneck(reads)
+        if self.win_gpu is not None:
+            v = self.win_gpu.fresh()
+            if v is not None:
+                s["gpu_util"] = v
         if self.ps:
             try:
                 s["cpu"] = self.ps.cpu_percent(interval=None)
