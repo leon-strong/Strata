@@ -7608,12 +7608,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // group compute with the previous group's weights (caught by the bit-exactness gate:
                             // different text, 1.1-nat logprob deltas).
                             const size_t q0 = j0 % (size_t) m.dq_n;
+                            // The compiled geometry's widths, not Flash-Next's 1280/2560/640: the ring is
+                            // allocated with kFF2*kEmbd / kEmbd*kFF a slot (init), so the old literals read a
+                            // q4_lite layer at Flash-Next's offsets and rows (garbage -> #879 NaN on q4_lite;
+                            // the 2026-12-04 bisect saw it on IQ4_XS, and 2026-12-06 on IQ3_XXS).
                             const uint16_t* Wb = (proj == 0 ? m.dq_gu_blk : m.dq_d_blk) +
-                                                 q0 * (proj == 0 ? (size_t) 1280 * 2560 : (size_t) 2560 * 640);
+                                                 q0 * (proj == 0 ? (size_t) kFF2 * kEmbd : (size_t) kEmbd * kFF);
                             float* Yb = proj == 0 ? m.GU : m.Dm;
-                            const int64_t Nn = proj == 0 ? 1280 : N;
-                            const int64_t Kk = proj == 0 ? N : 640;
-                            const int64_t ld = proj == 0 ? 1280 : N;
+                            const int64_t Nn = proj == 0 ? kFF2 : kEmbd;
+                            const int64_t Kk = proj == 0 ? kEmbd : kFF;
+                            const int64_t ld = proj == 0 ? kFF2 : kEmbd;
                             if (n <= (size_t) kMaxGroupExperts) {
                                 // every entry of the group is filled, so a short group cannot hand the launch a
                                 // stale row offset; `ok_g` only decides whether the launch is offered at all
@@ -7649,8 +7653,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             for (size_t i = 0; i < n; ++i) {
                                 const int32_t e = order[j0 + i];
                                 const int64_t o0 = m.off[(size_t) e], ne_g = m.cnt[(size_t) e];
-                                swiglu_interleaved(m.GU + o0 * 1280, m.Hh + o0 * 640, ne_g, m.cs);
-                                if (had_d) strata::kernels::hadamard_rows_f16(m.Hh + o0 * 640, ne_g, 640, had_block, had_sh, m.cs);
+                                swiglu_interleaved(m.GU + o0 * kFF2, m.Hh + o0 * kFF, ne_g, m.cs);
+                                if (had_d) strata::kernels::hadamard_rows_f16(m.Hh + o0 * kFF, ne_g, kFF, had_block, had_sh, m.cs);
                             }
                             pt.mark(kPfGemmD, cs);
                             if (!gemm_group(1, j0, n)) return false;
