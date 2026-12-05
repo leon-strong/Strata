@@ -7593,7 +7593,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const bool ok = proj == 0
                                     ? strata_wmma_grouped_tq_gu(ptrs, (int) f.gu_type, 0 /* gate: blob + 0 */,
                                                                 (int64_t) f.up_off, m.Xs, m.GU, roff, rne, (int) n,
-                                                                (int64_t) f.n_ff, (int64_t) f.n_embd, (int64_t) 1280,
+                                                                (int64_t) f.n_ff, (int64_t) f.n_embd, (int64_t) kFF2,
                                                                 0.0f, m.cs)
                                     : strata_wmma_grouped_tq_down(ptrs, (int) f.d_type, (int64_t) f.down_off, m.Hh, m.Dm,
                                                                   roff, rne, (int) n, (int64_t) f.n_ff,
