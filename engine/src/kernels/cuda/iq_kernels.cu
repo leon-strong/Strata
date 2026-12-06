@@ -3765,6 +3765,8 @@ bool iq_wmma_grouped(const uint8_t* const* blob, int type, int64_t gate_off, int
         switch (type) {
             case 18: return launch<18, true>(blobs, gate_off, up_off, down_off, rows, X_base, Y_base, m_tiles, N, K,
                                              ldy, row_bytes, beta, count, s) && hipGetLastError() == hipSuccess;
+            case 21: return launch<21, true>(blobs, gate_off, up_off, down_off, rows, X_base, Y_base, m_tiles, N, K,
+                                             ldy, row_bytes, beta, count, s) && hipGetLastError() == hipSuccess;
             case 22: return launch<22, true>(blobs, gate_off, up_off, down_off, rows, X_base, Y_base, m_tiles, N, K,
                                              ldy, row_bytes, beta, count, s) && hipGetLastError() == hipSuccess;
             case 23: return launch<23, true>(blobs, gate_off, up_off, down_off, rows, X_base, Y_base, m_tiles, N, K,
@@ -3791,9 +3793,18 @@ bool iq_wmma_grouped(const uint8_t* const* blob, int type, int64_t gate_off, int
                                     row_bytes, beta, count, s);
             return ok && hipGetLastError() == hipSuccess;
         }
+        case 21:
+            // IQ3_S: the IQ3_XXS pack's down role (n_ff = 512 here, a whole 256-value panel)
+            return K % 256 == 0 && launch<21, false>(blobs, gate_off, up_off, down_off, rows, X_base, Y_base, m_tiles,
+                                                     N, K, ldy, row_bytes, beta, count, s) && hipGetLastError() == hipSuccess;
         case 18: case 22: case 23:
             // a superblock-panel type on the down product only fits K = n_ff when that is a multiple of 256
-            return false;
+            // (Qwen4's n_ff = 512 is; the UD-IQ3_XXS pack's down roles mix IQ3_S / IQ4_XS)
+            if (K % 256 != 0) return false;
+            return (type == 18 ? launch<18, false>(blobs, gate_off, up_off, down_off, rows, X_base, Y_base, m_tiles, N, K, ldy, row_bytes, beta, count, s)
+                    : type == 22 ? launch<22, false>(blobs, gate_off, up_off, down_off, rows, X_base, Y_base, m_tiles, N, K, ldy, row_bytes, beta, count, s)
+                                 : launch<23, false>(blobs, gate_off, up_off, down_off, rows, X_base, Y_base, m_tiles, N, K, ldy, row_bytes, beta, count, s)) &&
+                   hipGetLastError() == hipSuccess;
         default: return false;
     }
 #else
