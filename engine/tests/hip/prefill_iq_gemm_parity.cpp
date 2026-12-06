@@ -224,6 +224,8 @@ int main() {
         ok = ok && run_case(p[0], p[1], 2560, 640, {64}, what);
     }
     ok = ok && run_case(22, 20, 256, 128, {5, 130, 33}, "small group");
+    ok = ok && run_case(12, 13, 2048, 512, {1, 5, 130}, "Q4_K/Q5_K group (Qwen4)");
+    ok = ok && run_case(13, 14, 2048, 512, {1, 5, 130}, "Q5_K/Q6_K group (Qwen4)");
     std::printf("prefill_iq_gemm_parity: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

@@ -3765,6 +3765,12 @@ bool iq_wmma_grouped(const uint8_t* const* blob, int type, int64_t gate_off, int
         switch (type) {
             case 18: return launch<18, true>(blobs, gate_off, up_off, down_off, rows, X_base, Y_base, m_tiles, N, K,
                                              ldy, row_bytes, beta, count, s) && hipGetLastError() == hipSuccess;
+            case 12: case 13: case 14:
+                if (K % 256 != 0) return false;
+                return (type == 12 ? launch<12, true>(blobs, gate_off, up_off, down_off, rows, X_base, Y_base, m_tiles, N, K, ldy, row_bytes, beta, count, s)
+                        : type == 13 ? launch<13, true>(blobs, gate_off, up_off, down_off, rows, X_base, Y_base, m_tiles, N, K, ldy, row_bytes, beta, count, s)
+                                     : launch<14, true>(blobs, gate_off, up_off, down_off, rows, X_base, Y_base, m_tiles, N, K, ldy, row_bytes, beta, count, s)) &&
+                       hipGetLastError() == hipSuccess;
             case 22: return launch<22, true>(blobs, gate_off, up_off, down_off, rows, X_base, Y_base, m_tiles, N, K,
                                              ldy, row_bytes, beta, count, s) && hipGetLastError() == hipSuccess;
             case 23: return launch<23, true>(blobs, gate_off, up_off, down_off, rows, X_base, Y_base, m_tiles, N, K,
@@ -3791,6 +3797,11 @@ bool iq_wmma_grouped(const uint8_t* const* blob, int type, int64_t gate_off, int
                                     row_bytes, beta, count, s);
             return ok && hipGetLastError() == hipSuccess;
         }
+        case 13: case 14:
+            if (K % 256 != 0) return false;
+            return (type == 13 ? launch<13, false>(blobs, gate_off, up_off, down_off, rows, X_base, Y_base, m_tiles, N, K, ldy, row_bytes, beta, count, s)
+                                 : launch<14, false>(blobs, gate_off, up_off, down_off, rows, X_base, Y_base, m_tiles, N, K, ldy, row_bytes, beta, count, s)) &&
+                   hipGetLastError() == hipSuccess;
         case 18: case 22: case 23:
             // a superblock-panel type on the down product only fits K = n_ff when that is a multiple of 256
             return false;

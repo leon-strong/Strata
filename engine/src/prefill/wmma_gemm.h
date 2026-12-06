@@ -94,6 +94,11 @@ bool strata_wmma_grouped_tq_down(const uint8_t* const* blob, int type, int64_t d
 /// it stops dequantizing: on false its per-expert dequantize-then-GEMM path is the only one.
 bool strata_wmma_tq_supported(int type, int64_t n_ff, int64_t n_embd, bool down = false);
 
+/// The Q4_K / Q5_K / Q6_K fused roles are for the UD-Q4_K_XL pack, whose layer 0 gate/up is Q4_K or Q5_K.
+/// The IQ3_XXS pack also has a Q4_K down role on layers 24-31; that generic tile is not used there, so the
+/// flag keeps the IQ3 plan and its resident fast path unchanged.
+void strata_wmma_set_q4_fused(bool on);
+
 /// The widest group `strata_wmma_grouped_f16` accepts: the size of the per-group kernarg table.  A wider batch
 /// must be split by the caller.  (Gemm::kMaxGroupExperts is the engine-side spelling of the same bound.)
 constexpr int STRATA_WMMA_GROUP_MAX = 32;

@@ -2617,6 +2617,12 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     m.T_max = chunk;
     m.borrowed = borrow != nullptr;
     m.borrow_spill = m.borrowed && borrow_spill;
+    {
+        const auto& q4_lay = strata::kernels::cpu::expert_layout();
+        const bool q4_pack = q4_lay.native && !q4_lay.fmt.empty() &&
+                             (q4_lay.fmt[0].gu_type == 12 || q4_lay.fmt[0].gu_type == 13);
+        strata_wmma_set_q4_fused(q4_pack);
+    }
     bool ok = true;
     // one-time: events, the stager, the host buffers (for the largest chunk), the identity page table
     for (int i = 0; i < ring_cap(); ++i) {

@@ -673,13 +673,16 @@ static inline bool strata_wmma_grouped_tq_dispatch(const uint8_t* const* blob, i
                                                                          m_tiles, N, K, ldy, row_bytes, beta); break;
         // the IQ formats: the same tile, panels decoded from the packed blocks by the shipped dequantizers
         // (the kernel lives in iq_kernels.cu, the one TU that has the decoders)
-        case 18: case 20: case 22: case 23: case 42:
+        case 12: case 13: case 14: case 18: case 20: case 22: case 23: case 42:
             return strata::kernels::iq_wmma_grouped(blob, type, gate_off, up_off, down_off, X, Y, off, ne, count, N, K,
                                                     ldy, beta, GU, stream);
         default: return false;
     }
     return hipGetLastError() == hipSuccess;
 }
+
+static bool g_q4_fused = false;
+void strata_wmma_set_q4_fused(bool on) { g_q4_fused = on; }
 
 bool strata_wmma_tq_supported(int type, int64_t n_ff, int64_t n_embd, bool down) {
     if (n_ff <= 0 || n_embd <= 0) return false;
@@ -690,8 +693,9 @@ bool strata_wmma_tq_supported(int type, int64_t n_ff, int64_t n_embd, bool down)
     }
     // IQ2_S / IQ3_XXS / IQ4_XS take a 256-value superblock a panel; IQ4_NL / Q2_0 a 128-value one (their blocks
     // are 32 and 64 values).  The role fixes which side is K: gate/up reads n_embd, down reads n_ff.
-    const int panel = (type == 20 || type == 42) ? 128 : (type == 18 || type == 22 || type == 23) ? 256 : 0;
+    const int panel = (type == 20 || type == 42) ? 128 : (type == 12 || type == 13 || type == 14 || type == 18 || type == 22 || type == 23) ? 256 : 0;
     if (panel == 0) return false;
+    if ((type == 12 || type == 13 || type == 14) && (!g_q4_fused || (down && type == 12))) return false;
     const int64_t K = down ? n_ff : n_embd;
     const int64_t N = down ? n_embd : 2 * n_ff;
     if (K % panel != 0 || N % 64 != 0) return false;
